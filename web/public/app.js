@@ -3,7 +3,7 @@
 const IS_ELECTRON = /Electron/i.test(navigator.userAgent);
 
 const MAIN_CATEGORIES = [
-  { id: 'all', label: '📺 Todos' },
+  { id: 'all', label: '📺 En directo' },
   { id: 'favorites', label: '⭐ Favoritos' },
   { id: 'Generalistas', label: '🎬 Generalistas' },
   { id: 'Informativos', label: '📰 Informativos' },
@@ -11,7 +11,8 @@ const MAIN_CATEGORIES = [
   { id: 'Infantiles', label: '🧸 Infantiles' },
   { id: 'autonomicas', label: '🗺️ Autonómicas' },
   { id: 'internacional', label: '🌍 Internacional' },
-  { id: 'privadas', label: '🔐 Privadas (App)' }
+  { id: 'privadas', label: '🔐 Privadas (App)' },
+  { id: 'offline', label: '💤 Sin emisión ahora' }
 ];
 
 const NATIONAL_SET = new Set([
@@ -21,6 +22,8 @@ const NATIONAL_SET = new Set([
 const state = {
   type: 'tv',
   channels: [],
+  liveMap: {},
+  livePollTimer: null,
   intlCountries: [],
   intlChannels: [],
   selectedCommunity: 'all',
@@ -99,19 +102,31 @@ async function toggleFavorite(channelId) {
   }
 }
 
+function isChannelOffline(ch) {
+  if (!ch) return false;
+  return state.liveMap[ch.id] === false;
+}
+
+function getOfflineCount() {
+  return state.channels.filter((ch) => isChannelOffline(ch)).length;
+}
+
 function renderCategories() {
   const bar = $('category-bar');
+  const offCount = getOfflineCount();
+  const offLabel = offCount > 0 ? `💤 Sin emisión (${offCount})` : '💤 Sin emisión ahora';
   const cats = state.type === 'radio'
     ? [
-        { id: 'all', label: '📻 Todas las radios' },
+        { id: 'all', label: '📻 En directo' },
         { id: 'favorites', label: '⭐ Favoritas' },
         { id: 'Generalistas', label: '🎙️ Generalistas' },
         { id: 'Musicales', label: '🎵 Musicales' },
         { id: 'Deportivos', label: '⚽ Deportes' },
         { id: 'autonomicas', label: '🗺️ Autonómicas' },
-        { id: 'internacional', label: '🌍 Internacional' }
+        { id: 'internacional', label: '🌍 Internacional' },
+        { id: 'offline', label: offLabel }
       ]
-    : MAIN_CATEGORIES;
+    : MAIN_CATEGORIES.map((c) => (c.id === 'offline' ? { ...c, label: offLabel } : c));
 
   bar.innerHTML = cats
     .map((c) => `<button type="button" class="cat-pill ${state.activeCategory === c.id ? 'active' : ''}" data-cat="${c.id}">${c.label}</button>`)
@@ -168,8 +183,14 @@ function getFilteredChannels() {
   }
   return state.channels.filter((ch) => {
     if (q && !`${ch.name} ${ch.category}`.toLowerCase().includes(q)) return false;
-    if (state.activeCategory === 'all') return true;
+
+    const offline = isChannelOffline(ch);
+    if (state.activeCategory === 'offline') return offline;
+    // In Favorites, show all favorites with their live/offline badge; in all other live tabs, hide offline channels
     if (state.activeCategory === 'favorites') return state.favorites.has(ch.id);
+    if (offline) return false;
+
+    if (state.activeCategory === 'all') return true;
     if (state.activeCategory === 'privadas') return ch.isPrivateWeb;
     if (state.activeCategory === 'autonomicas') {
       if (NATIONAL_SET.has(ch.category)) return false;
@@ -206,18 +227,25 @@ function renderChannels() {
   grid.innerHTML = list.map((ch) => {
     const isFav = state.favorites.has(ch.id);
     const isPlaying = state.currentChannel && state.currentChannel.id === ch.id;
-    const badgeHtml = ch.isYoutubeOnly
-      ? '<span class="badge badge-direct">▶ YouTube Live</span>'
-      : ch.hasDirectStream
-        ? '<span class="badge badge-direct">● Directo</span>'
-        : '<span class="badge badge-app">🔐 Ventana App</span>';
+    const offline = isChannelOffline(ch);
+
+    let badgeHtml;
+    if (offline) {
+      badgeHtml = '<span class="badge badge-offline">○ Desconectado</span>';
+    } else if (ch.isYoutubeOnly) {
+      badgeHtml = '<span class="badge badge-direct">● En directo · YT</span>';
+    } else if (ch.hasDirectStream) {
+      badgeHtml = '<span class="badge badge-direct">● En directo</span>';
+    } else {
+      badgeHtml = '<span class="badge badge-app">● En directo · App</span>';
+    }
 
     const logoHtml = ch.logo
       ? `<img src="${escapeHtml(ch.logo)}" alt="${escapeHtml(ch.name)}" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'logo-fallback',textContent:'${escapeHtml(initials(ch.name))}'}))" />`
       : `<span class="logo-fallback">${escapeHtml(initials(ch.name))}</span>`;
 
     return `
-      <article class="channel-card ${isPlaying ? 'playing' : ''}" data-id="${escapeHtml(ch.id)}">
+      <article class="channel-card ${isPlaying ? 'playing' : ''} ${offline ? 'is-offline' : ''}" data-id="${escapeHtml(ch.id)}">
         <button type="button" class="fav-btn ${isFav ? 'is-fav' : ''}" data-fav="${escapeHtml(ch.id)}" title="Favorito">
           ${isFav ? '★' : '☆'}
         </button>
@@ -256,6 +284,30 @@ async function loadInternationalChannels(countryCode, forceRefresh = false) {
   }
 }
 
+async function pollLiveStatus(force = false) {
+  if (state.livePollTimer) {
+    clearTimeout(state.livePollTimer);
+    state.livePollTimer = null;
+  }
+  try {
+    const data = await apiJson(`/api/live-status?type=${state.type}${force ? '&refresh=1' : ''}`);
+    if (data && data.statuses) {
+      state.liveMap = data.statuses;
+      renderCategories();
+      if (state.activeCategory !== 'internacional') {
+        renderChannels();
+      }
+    }
+    if (data && data.checking) {
+      state.livePollTimer = setTimeout(() => pollLiveStatus(false), 2500);
+    } else {
+      state.livePollTimer = setTimeout(() => pollLiveStatus(false), 240000);
+    }
+  } catch {
+    // ignore background status errors
+  }
+}
+
 async function loadChannels(forceRefresh = false) {
   $('channels-grid').innerHTML = '<div class="loading-box">Cargando catálogo oficial de TDT en abierto...</div>';
   try {
@@ -263,7 +315,8 @@ async function loadChannels(forceRefresh = false) {
     state.channels = data.channels || [];
     renderCategories();
     renderChannels();
-    if (forceRefresh) showToast(`Catálogo actualizado (${state.channels.length} canales).`, 'success');
+    pollLiveStatus(forceRefresh);
+    if (forceRefresh) showToast(`Catálogo actualizado (${state.channels.length} canales). Comprobando directos...`, 'success');
   } catch (err) {
     $('channels-grid').innerHTML = `<div class="loading-box">Error al cargar canales: ${escapeHtml(err.message)}</div>`;
     showToast(err.message, 'error');

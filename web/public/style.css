@@ -549,6 +549,16 @@ body {
 .badge-muted { background: rgba(148, 163, 184, 0.14); color: var(--muted); }
 .badge-direct { background: var(--success-soft); color: #86efac; }
 .badge-app { background: var(--warn-soft); color: #fcd34d; }
+.badge-offline { background: rgba(100, 116, 139, 0.22); color: #cbd5e1; }
+
+.channel-card.is-offline {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
+.channel-card.is-offline:hover {
+  opacity: 1;
+}
 
 .btn {
   display: inline-flex;

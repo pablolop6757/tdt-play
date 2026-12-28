@@ -65,6 +65,15 @@ const INTERNATIONAL_COUNTRIES = [
 const INTERNATIONAL_CODES = new Set(INTERNATIONAL_COUNTRIES.map((c) => c.code));
 const intlCache = new Map();
 
+// Keep only tertulia/program channels in "Streaming" (e.g. Gerard Romero / Jijantes), filter out personal gaming streamers
+const ALLOWED_STREAMING_REGEX = /gerard\s*romero|jijantes|chiringuito|tertulia|kings\s*league|podcast|partidazo|carrusel|larguero|radio|noticias|tv\b/i;
+
+const LIVE_STATUS_TTL_MS = 4 * 60 * 1000;
+const liveStatusState = {
+  tv: { map: {}, checking: false, lastRun: 0, checked: 0, total: 0 },
+  radio: { map: {}, checking: false, lastRun: 0, checked: 0, total: 0 }
+};
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -219,6 +228,13 @@ function normalizeTdtChannels(rawJson, type) {
 
     for (const ch of list) {
       if (!ch || !ch.name) continue;
+      const chName = String(ch.name).trim();
+
+      // Filter out personal/gaming streamers from "Streaming" ambit; keep tertulia/program channels (e.g. Gerard Romero / Jijantes)
+      if (category.toLowerCase() === 'streaming' && !ALLOWED_STREAMING_REGEX.test(chName)) {
+        continue;
+      }
+
       const extraInfo = Array.isArray(ch.extra_info) ? ch.extra_info.map((x) => String(x).toUpperCase()) : [];
       const rawOptions = Array.isArray(ch.options) ? ch.options : [];
       const streams = rawOptions
@@ -249,11 +265,12 @@ function normalizeTdtChannels(rawJson, type) {
       const web = typeof ch.web === 'string' && /^https?:\/\//i.test(ch.web) ? ch.web.trim() : '';
       if (!hasDirectStream && !web) continue;
 
-      const id = `${type}:${category}:${ch.name}`.toLowerCase().replace(/[^a-z0-9:]+/g, '-');
+      const displayName = /^gerard\s*romero$/i.test(chName) ? 'Jijantes (Gerard Romero)' : chName;
+      const id = `${type}:${category}:${chName}`.toLowerCase().replace(/[^a-z0-9:]+/g, '-');
       channels.push({
         id,
-        name: String(ch.name).trim(),
-        category,
+        name: displayName,
+        category: category.toLowerCase() === 'streaming' ? 'Deportivos' : category,
         logo: typeof ch.logo === 'string' ? ch.logo.trim() : '',
         web,
         epgId: ch.epg_id || null,
@@ -396,6 +413,130 @@ async function getInternationalChannels(countryCode, type = 'tv', forceRefresh =
   const data = { country: countryInfo, type: kind, channels };
   intlCache.set(cacheKey, { data, fetchedAt: Date.now() });
   return data;
+}
+
+function probeUrlSnippet(urlStr, timeoutMs = 4500, maxBytes = 250000) {
+  return new Promise((resolve) => {
+    let parsed;
+    try {
+      parsed = validateExternalUrl(urlStr);
+    } catch {
+      return resolve({ ok: false, status: 0, text: '' });
+    }
+    const client = parsed.protocol === 'https:' ? https : http;
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const req = client.get(
+      parsed,
+      {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8'
+        },
+        timeout: timeoutMs
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+          res.resume();
+          const next = new URL(res.headers.location, parsed).toString();
+          probeUrlSnippet(next, timeoutMs, maxBytes).then(done);
+          return;
+        }
+        if (status < 200 || status >= 400) {
+          res.resume();
+          done({ ok: false, status, text: '' });
+          return;
+        }
+        const chunks = [];
+        let bytes = 0;
+        res.on('data', (c) => {
+          chunks.push(c);
+          bytes += c.length;
+          if (bytes >= maxBytes) {
+            res.destroy();
+            done({ ok: true, status, text: Buffer.concat(chunks).toString('utf8') });
+          }
+        });
+        res.on('end', () => done({ ok: true, status, text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', () => done({ ok: bytes > 0, status, text: Buffer.concat(chunks).toString('utf8') }));
+      }
+    );
+    req.on('timeout', () => { req.destroy(); done({ ok: false, status: 0, text: '' }); });
+    req.on('error', () => done({ ok: false, status: 0, text: '' }));
+  });
+}
+
+async function checkSingleChannelLive(ch) {
+  if (!ch) return true;
+  if (ch.isPrivateWeb) {
+    // Check Twitch live status if private web points to twitch.tv
+    if (/twitch\.tv\//i.test(ch.web)) {
+      const r = await probeUrlSnippet(ch.web, 5000, 300000);
+      if (!r.ok) return false;
+      return /"isLiveBroadcast"\s*:\s*true/i.test(r.text);
+    }
+    return true;
+  }
+
+  for (const s of ch.streams || []) {
+    if (s.format === 'youtube') {
+      const r = await probeUrlSnippet(s.url, 5500, 350000);
+      if (r.ok && /"isLive"\s*:\s*true|"isLiveNow"\s*:\s*true/i.test(r.text)) {
+        return true;
+      }
+      continue;
+    }
+    // HLS / audio stream check
+    const r = await probeUrlSnippet(s.url, 3800, 4096);
+    if (r.ok) {
+      if (s.format === 'm3u8' || /\.m3u8(\?|$)/i.test(s.url)) {
+        if (r.text.includes('#EXTM3U')) return true;
+      } else {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function runLiveStatusScan(type = 'tv', force = false) {
+  const key = type === 'radio' ? 'radio' : 'tv';
+  const st = liveStatusState[key];
+  if (st.checking) return;
+  if (!force && st.lastRun > 0 && Date.now() - st.lastRun < LIVE_STATUS_TTL_MS) return;
+
+  st.checking = true;
+  try {
+    const data = await getChannels(key, false);
+    const list = data.channels || [];
+    st.total = list.length;
+    st.checked = 0;
+
+    const concurrency = 14;
+    let cursor = 0;
+
+    async function worker() {
+      while (cursor < list.length) {
+        const ch = list[cursor++];
+        const isLive = await checkSingleChannelLive(ch);
+        st.map[ch.id] = isLive;
+        st.checked += 1;
+      }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, () => worker()));
+    st.lastRun = Date.now();
+  } catch {
+    // ignore scan errors
+  } finally {
+    st.checking = false;
+  }
 }
 
 async function getChannels(type = 'tv', forceRefresh = false) {
@@ -658,6 +799,24 @@ async function handleApi(req, res, parsedUrl) {
       const refresh = searchParams.get('refresh') === '1';
       const data = await getInternationalChannels(country, type, refresh);
       return sendJson(res, 200, { ok: true, ...data });
+    }
+
+    if (pathname === '/api/live-status' && method === 'GET') {
+      const type = searchParams.get('type') === 'radio' ? 'radio' : 'tv';
+      const force = searchParams.get('refresh') === '1';
+      const st = liveStatusState[type];
+      if (!st.checking && (force || st.lastRun === 0 || Date.now() - st.lastRun >= LIVE_STATUS_TTL_MS)) {
+        runLiveStatusScan(type, force);
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        type,
+        checking: st.checking,
+        checked: st.checked,
+        total: st.total,
+        lastRun: st.lastRun,
+        statuses: st.map
+      });
     }
 
     if (pathname === '/api/proxy' && method === 'GET') {
