@@ -9,18 +9,22 @@ const MAIN_CATEGORIES = [
   { id: 'Informativos', label: '📰 Informativos' },
   { id: 'Deportivos', label: '⚽ Deportivos' },
   { id: 'Infantiles', label: '🧸 Infantiles' },
-  { id: 'P. de Asturias', label: '🏔️ Asturias' },
   { id: 'autonomicas', label: '🗺️ Autonómicas' },
+  { id: 'internacional', label: '🌍 Internacional' },
   { id: 'privadas', label: '🔐 Privadas (App)' }
 ];
 
 const NATIONAL_SET = new Set([
-  'Generalistas', 'Informativos', 'Deportivos', 'Infantiles', 'Eventuales', 'Streaming', 'Musicales'
+  'Generalistas', 'Informativos', 'Deportivos', 'Infantiles', 'Eventuales', 'Streaming', 'Musicales', 'Populares'
 ]);
 
 const state = {
   type: 'tv',
   channels: [],
+  intlCountries: [],
+  intlChannels: [],
+  selectedCommunity: 'all',
+  selectedCountry: 'pt',
   favorites: new Set(),
   activeCategory: 'all',
   search: '',
@@ -104,24 +108,74 @@ function renderCategories() {
         { id: 'Generalistas', label: '🎙️ Generalistas' },
         { id: 'Musicales', label: '🎵 Musicales' },
         { id: 'Deportivos', label: '⚽ Deportes' },
-        { id: 'P. de Asturias', label: '🏔️ Asturias' },
-        { id: 'autonomicas', label: '🗺️ Autonómicas' }
+        { id: 'autonomicas', label: '🗺️ Autonómicas' },
+        { id: 'internacional', label: '🌍 Internacional' }
       ]
     : MAIN_CATEGORIES;
 
   bar.innerHTML = cats
     .map((c) => `<button type="button" class="cat-pill ${state.activeCategory === c.id ? 'active' : ''}" data-cat="${c.id}">${c.label}</button>`)
     .join('');
+
+  renderSubSelector();
+}
+
+function getCommunitiesList() {
+  const counts = new Map();
+  for (const ch of state.channels) {
+    if (!NATIONAL_SET.has(ch.category)) {
+      counts.set(ch.category, (counts.get(ch.category) || 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'es'));
+}
+
+function renderSubSelector() {
+  const sub = $('sub-selector-bar');
+  if (state.activeCategory === 'autonomicas') {
+    const comms = getCommunitiesList();
+    sub.classList.remove('hidden');
+    sub.innerHTML =
+      `<button type="button" class="sub-pill ${state.selectedCommunity === 'all' ? 'active' : ''}" data-comm="all">Todas las comunidades</button>` +
+      comms
+        .map((c) => `<button type="button" class="sub-pill ${state.selectedCommunity === c.name ? 'active' : ''}" data-comm="${escapeHtml(c.name)}">${escapeHtml(c.name)} <span class="sub-pill-count">(${c.count})</span></button>`)
+        .join('');
+    return;
+  }
+
+  if (state.activeCategory === 'internacional') {
+    sub.classList.remove('hidden');
+    sub.innerHTML = state.intlCountries
+      .map((c) => `<button type="button" class="sub-pill ${state.selectedCountry === c.code ? 'active' : ''}" data-country="${c.code}">${c.flag} ${escapeHtml(c.name)}</button>`)
+      .join('');
+    return;
+  }
+
+  sub.classList.add('hidden');
+  sub.innerHTML = '';
+}
+
+function getActiveChannelPool() {
+  return state.activeCategory === 'internacional' ? state.intlChannels : state.channels;
 }
 
 function getFilteredChannels() {
   const q = state.search.trim().toLowerCase();
+  if (state.activeCategory === 'internacional') {
+    return state.intlChannels.filter((ch) => !q || `${ch.name} ${ch.category}`.toLowerCase().includes(q));
+  }
   return state.channels.filter((ch) => {
     if (q && !`${ch.name} ${ch.category}`.toLowerCase().includes(q)) return false;
     if (state.activeCategory === 'all') return true;
     if (state.activeCategory === 'favorites') return state.favorites.has(ch.id);
     if (state.activeCategory === 'privadas') return ch.isPrivateWeb;
-    if (state.activeCategory === 'autonomicas') return !NATIONAL_SET.has(ch.category);
+    if (state.activeCategory === 'autonomicas') {
+      if (NATIONAL_SET.has(ch.category)) return false;
+      if (state.selectedCommunity !== 'all') return ch.category === state.selectedCommunity;
+      return true;
+    }
     return ch.category === state.activeCategory;
   });
 }
@@ -129,10 +183,19 @@ function getFilteredChannels() {
 function renderChannels() {
   const list = getFilteredChannels();
   const grid = $('channels-grid');
-  const activeCatObj = MAIN_CATEGORIES.find((c) => c.id === state.activeCategory);
-  $('section-title').textContent = state.search
-    ? `Resultados para "${state.search}"`
-    : (activeCatObj ? activeCatObj.label.replace(/^[^\s]+\s/, '') : state.activeCategory);
+  let titleText = 'Todos los canales';
+  if (state.search) {
+    titleText = `Resultados para "${state.search}"`;
+  } else if (state.activeCategory === 'autonomicas') {
+    titleText = state.selectedCommunity === 'all' ? 'Autonómicas (todas)' : `Autonómicas · ${state.selectedCommunity}`;
+  } else if (state.activeCategory === 'internacional') {
+    const c = state.intlCountries.find((x) => x.code === state.selectedCountry);
+    titleText = c ? `${c.flag} ${c.name} (${state.type === 'radio' ? 'Radios' : 'TV'})` : 'Internacional';
+  } else {
+    const activeCatObj = MAIN_CATEGORIES.find((c) => c.id === state.activeCategory);
+    titleText = activeCatObj ? activeCatObj.label.replace(/^[^\s]+\s/, '') : state.activeCategory;
+  }
+  $('section-title').textContent = titleText;
   $('channels-count').textContent = `${list.length} canales`;
 
   if (list.length === 0) {
@@ -167,6 +230,30 @@ function renderChannels() {
       </article>
     `;
   }).join('');
+}
+
+async function loadInternationalCountries() {
+  try {
+    const data = await apiJson('/api/international/countries');
+    state.intlCountries = data.countries || [];
+  } catch {
+    state.intlCountries = [];
+  }
+}
+
+async function loadInternationalChannels(countryCode, forceRefresh = false) {
+  state.selectedCountry = countryCode;
+  renderSubSelector();
+  $('channels-grid').innerHTML = '<div class="loading-box">Cargando canales públicos del país...</div>';
+  try {
+    const data = await apiJson(`/api/international/channels?country=${encodeURIComponent(countryCode)}&type=${state.type}${forceRefresh ? '&refresh=1' : ''}`);
+    state.intlChannels = data.channels || [];
+    renderChannels();
+  } catch (err) {
+    state.intlChannels = [];
+    $('channels-grid').innerHTML = `<div class="loading-box">Error al cargar país: ${escapeHtml(err.message)}</div>`;
+    showToast(err.message, 'error');
+  }
 }
 
 async function loadChannels(forceRefresh = false) {
@@ -480,7 +567,25 @@ $('category-bar').addEventListener('click', (e) => {
   if (!pill) return;
   state.activeCategory = pill.dataset.cat;
   renderCategories();
-  renderChannels();
+  if (state.activeCategory === 'internacional') {
+    loadInternationalChannels(state.selectedCountry, false);
+  } else {
+    renderChannels();
+  }
+});
+
+$('sub-selector-bar').addEventListener('click', (e) => {
+  const commBtn = e.target.closest('[data-comm]');
+  if (commBtn) {
+    state.selectedCommunity = commBtn.dataset.comm;
+    renderSubSelector();
+    renderChannels();
+    return;
+  }
+  const countryBtn = e.target.closest('[data-country]');
+  if (countryBtn) {
+    loadInternationalChannels(countryBtn.dataset.country, false);
+  }
 });
 
 $('search-input').addEventListener('input', (e) => {
@@ -488,7 +593,13 @@ $('search-input').addEventListener('input', (e) => {
   renderChannels();
 });
 
-$('btn-refresh').addEventListener('click', () => loadChannels(true));
+$('btn-refresh').addEventListener('click', () => {
+  if (state.activeCategory === 'internacional') {
+    loadInternationalChannels(state.selectedCountry, true);
+  } else {
+    loadChannels(true);
+  }
+});
 
 $('channels-grid').addEventListener('click', (e) => {
   const favBtn = e.target.closest('[data-fav]');
@@ -499,7 +610,8 @@ $('channels-grid').addEventListener('click', (e) => {
   }
   const card = e.target.closest('.channel-card');
   if (!card) return;
-  const ch = state.channels.find((c) => c.id === card.dataset.id);
+  const pool = getActiveChannelPool();
+  const ch = pool.find((c) => c.id === card.dataset.id);
   selectChannel(ch);
 });
 
@@ -559,7 +671,7 @@ document.addEventListener('keydown', (e) => {
 
 // Boot
 (async function init() {
-  await loadFavorites();
+  await Promise.all([loadFavorites(), loadInternationalCountries()]);
   renderCategories();
   await loadChannels(false);
 })();

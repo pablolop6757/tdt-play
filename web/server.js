@@ -22,6 +22,49 @@ const TDT_TV_URL = 'https://www.tdtchannels.com/lists/tv.json';
 const TDT_RADIO_URL = 'https://www.tdtchannels.com/lists/radio.json';
 const CACHE_TTL_MS = 30 * 60 * 1000;
 
+const VIVE_RADIO_LOGO = 'https://graph.facebook.com/158974217473244/picture?width=200&height=200';
+const CUSTOM_SPANISH_RADIOS = [
+  { name: 'Vive! Radio Salamanca', category: 'Castilla y León', url: 'https://streaming.viveradio.es/vivesalamanca', web: 'https://www.viveradio.es/viveSalamanca', logo: VIVE_RADIO_LOGO },
+  { name: 'Vive! Radio Valladolid', category: 'Castilla y León', url: 'https://streaming.viveradio.es/vivevalladolid', web: 'https://www.viveradio.es/viveValladolid', logo: VIVE_RADIO_LOGO },
+  { name: 'Vive! Radio León', category: 'Castilla y León', url: 'https://streaming.viveradio.es/viveleon', web: 'https://www.viveradio.es/viveLeon', logo: VIVE_RADIO_LOGO },
+  { name: 'Vive! Radio Ávila', category: 'Castilla y León', url: 'https://streaming.viveradio.es/viveavila', web: 'https://www.viveradio.es/viveAvila', logo: VIVE_RADIO_LOGO },
+  { name: 'Vive! Radio Palencia', category: 'Castilla y León', url: 'https://streaming.viveradio.es/vivepalencia', web: 'https://www.viveradio.es/vivePalencia', logo: VIVE_RADIO_LOGO },
+  { name: 'Vive! Radio Segovia', category: 'Castilla y León', url: 'https://streaming.viveradio.es/vivesegovia', web: 'https://www.viveradio.es/viveSegovia', logo: VIVE_RADIO_LOGO },
+  { name: 'Vive! Radio Soria', category: 'Castilla y León', url: 'https://streaming.viveradio.es/vivesoria', web: 'https://www.viveradio.es/viveSoria', logo: VIVE_RADIO_LOGO },
+  { name: 'Vive! Radio Zamora', category: 'Castilla y León', url: 'https://streaming.viveradio.es/vivezamora', web: 'https://www.viveradio.es/viveZamora', logo: VIVE_RADIO_LOGO },
+  { name: 'Vive! Radio Bierzo', category: 'Castilla y León', url: 'https://streaming.viveradio.es/vivebierzo', web: 'https://www.viveradio.es/viveBierzo', logo: VIVE_RADIO_LOGO }
+];
+
+const INTERNATIONAL_COUNTRIES = [
+  { code: 'pt', name: 'Portugal', flag: '🇵🇹' },
+  { code: 'fr', name: 'Francia', flag: '🇫🇷' },
+  { code: 'gb', name: 'Reino Unido', flag: '🇬🇧' },
+  { code: 'us', name: 'Estados Unidos', flag: '🇺🇸' },
+  { code: 'it', name: 'Italia', flag: '🇮🇹' },
+  { code: 'de', name: 'Alemania', flag: '🇩🇪' },
+  { code: 'ar', name: 'Argentina', flag: '🇦🇷' },
+  { code: 'mx', name: 'México', flag: '🇲🇽' },
+  { code: 'co', name: 'Colombia', flag: '🇨🇴' },
+  { code: 'cl', name: 'Chile', flag: '🇨🇱' },
+  { code: 'pe', name: 'Perú', flag: '🇵🇪' },
+  { code: 'uy', name: 'Uruguay', flag: '🇺🇾' },
+  { code: 'br', name: 'Brasil', flag: '🇧🇷' },
+  { code: 'ad', name: 'Andorra', flag: '🇦🇩' },
+  { code: 'ch', name: 'Suiza', flag: '🇨🇭' },
+  { code: 'be', name: 'Bélgica', flag: '🇧🇪' },
+  { code: 'nl', name: 'Países Bajos', flag: '🇳🇱' },
+  { code: 'ie', name: 'Irlanda', flag: '🇮🇪' },
+  { code: 'ca', name: 'Canadá', flag: '🇨🇦' },
+  { code: 'au', name: 'Australia', flag: '🇦🇺' },
+  { code: 'jp', name: 'Japón', flag: '🇯🇵' },
+  { code: 'kr', name: 'Corea del Sur', flag: '🇰🇷' },
+  { code: 'pl', name: 'Polonia', flag: '🇵🇱' },
+  { code: 'se', name: 'Suecia', flag: '🇸🇪' }
+];
+
+const INTERNATIONAL_CODES = new Set(INTERNATIONAL_COUNTRIES.map((c) => c.code));
+const intlCache = new Map();
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -223,10 +266,136 @@ function normalizeTdtChannels(rawJson, type) {
     }
   }
 
+  // Append curated Spanish radio stations missing from TDTChannels (e.g. Vive! Radio Salamanca)
+  if (type === 'radio') {
+    const existingNames = new Set(channels.map((c) => c.name.toLowerCase()));
+    for (const extra of CUSTOM_SPANISH_RADIOS) {
+      if (existingNames.has(extra.name.toLowerCase())) continue;
+      categoriesSet.add(extra.category);
+      channels.push({
+        id: `radio:${extra.category}:${extra.name}`.toLowerCase().replace(/[^a-z0-9:]+/g, '-'),
+        name: extra.name,
+        category: extra.category,
+        logo: extra.logo,
+        web: extra.web,
+        epgId: null,
+        streams: [{ format: 'stream', url: extra.url, embedUrl: null, res: null }],
+        hasDirectStream: true,
+        isYoutubeOnly: false,
+        isPrivateWeb: false,
+        type: 'radio'
+      });
+    }
+  }
+
   return {
     categories: Array.from(categoriesSet),
     channels
   };
+}
+
+function parseM3uPlaylist(m3uText, countryCode, countryName) {
+  const lines = String(m3uText || '').split(/\r?\n/);
+  const channels = [];
+  let pending = null;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXTINF:')) {
+      const logoMatch = line.match(/tvg-logo="([^"]*)"/i);
+      const groupMatch = line.match(/group-title="([^"]*)"/i);
+      const commaIdx = line.lastIndexOf(',');
+      const rawName = commaIdx >= 0 ? line.slice(commaIdx + 1).trim() : 'Canal';
+      const cleanName = rawName.replace(/\s*\(\d+p\)/gi, '').trim();
+      pending = {
+        name: cleanName || rawName,
+        logo: logoMatch ? logoMatch[1].trim() : '',
+        group: groupMatch && groupMatch[1] ? groupMatch[1].split(';')[0].trim() : countryName
+      };
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+    if (pending && /^https?:\/\//i.test(line)) {
+      const isYt = /(?:youtube\.com|youtu\.be)\//i.test(line);
+      channels.push({
+        id: `intl:tv:${countryCode}:${pending.name}:${channels.length}`.toLowerCase().replace(/[^a-z0-9:]+/g, '-'),
+        name: pending.name,
+        category: pending.group || countryName,
+        country: countryCode,
+        logo: pending.logo,
+        web: '',
+        epgId: null,
+        streams: [{
+          format: isYt ? 'youtube' : 'm3u8',
+          url: line,
+          embedUrl: isYt ? toYoutubeEmbedUrl(line) : null,
+          res: null
+        }],
+        hasDirectStream: true,
+        isYoutubeOnly: isYt,
+        isPrivateWeb: false,
+        type: 'tv'
+      });
+      pending = null;
+      if (channels.length >= 160) break;
+    }
+  }
+  return channels;
+}
+
+async function getInternationalChannels(countryCode, type = 'tv', forceRefresh = false) {
+  const cc = String(countryCode || '').toLowerCase().trim();
+  if (!INTERNATIONAL_CODES.has(cc)) {
+    throw new Error('País no soportado.');
+  }
+  const kind = type === 'radio' ? 'radio' : 'tv';
+  const cacheKey = `${kind}:${cc}`;
+  const cached = intlCache.get(cacheKey);
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  const countryInfo = INTERNATIONAL_COUNTRIES.find((c) => c.code === cc);
+  let channels = [];
+
+  if (kind === 'tv') {
+    const url = `https://iptv-org.github.io/iptv/countries/${cc}.m3u`;
+    const res = await fetchBuffer(url);
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`No se pudieron cargar los canales de ${countryInfo.name} (HTTP ${res.status})`);
+    }
+    channels = parseM3uPlaylist(res.body.toString('utf8'), cc, countryInfo.name);
+  } else {
+    const url = `https://de1.api.radio-browser.info/json/stations/bycountrycodeexact/${cc.toUpperCase()}?limit=70&order=clickcount&reverse=true&hidebroken=true`;
+    const res = await fetchBuffer(url);
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`No se pudieron cargar las radios de ${countryInfo.name} (HTTP ${res.status})`);
+    }
+    const rawStations = JSON.parse(res.body.toString('utf8'));
+    if (Array.isArray(rawStations)) {
+      channels = rawStations
+        .filter((s) => s && s.name && (s.url_resolved || s.url) && /^https?:\/\//i.test(s.url_resolved || s.url))
+        .map((s, idx) => ({
+          id: `intl:radio:${cc}:${s.name}:${idx}`.toLowerCase().replace(/[^a-z0-9:]+/g, '-'),
+          name: String(s.name).trim(),
+          category: (s.tags ? String(s.tags).split(',')[0].trim() : '') || countryInfo.name,
+          country: cc,
+          logo: typeof s.favicon === 'string' ? s.favicon.trim() : '',
+          web: typeof s.homepage === 'string' && /^https?:\/\//i.test(s.homepage) ? s.homepage.trim() : '',
+          epgId: null,
+          streams: [{ format: 'stream', url: String(s.url_resolved || s.url).trim(), embedUrl: null, res: null }],
+          hasDirectStream: true,
+          isYoutubeOnly: false,
+          isPrivateWeb: false,
+          type: 'radio'
+        }));
+    }
+  }
+
+  const data = { country: countryInfo, type: kind, channels };
+  intlCache.set(cacheKey, { data, fetchedAt: Date.now() });
+  return data;
 }
 
 async function getChannels(type = 'tv', forceRefresh = false) {
@@ -477,6 +646,18 @@ async function handleApi(req, res, parsedUrl) {
       const refresh = searchParams.get('refresh') === '1';
       const data = await getChannels(type, refresh);
       return sendJson(res, 200, { ok: true, type, ...data });
+    }
+
+    if (pathname === '/api/international/countries' && method === 'GET') {
+      return sendJson(res, 200, { ok: true, countries: INTERNATIONAL_COUNTRIES });
+    }
+
+    if (pathname === '/api/international/channels' && method === 'GET') {
+      const country = searchParams.get('country') || 'pt';
+      const type = searchParams.get('type') === 'radio' ? 'radio' : 'tv';
+      const refresh = searchParams.get('refresh') === '1';
+      const data = await getInternationalChannels(country, type, refresh);
+      return sendJson(res, 200, { ok: true, ...data });
     }
 
     if (pathname === '/api/proxy' && method === 'GET') {
