@@ -249,6 +249,50 @@ body {
   background: #000;
 }
 
+.video-stage video::cue {
+  background: rgba(8, 11, 18, 0.82);
+  color: #ffffff;
+  font-size: 1.08em;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
+.subtitle-overlay {
+  position: absolute;
+  left: 50%;
+  bottom: 58px;
+  transform: translateX(-50%);
+  max-width: 84%;
+  pointer-events: none;
+  z-index: 12;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.subtitle-line {
+  display: inline-block;
+  background: rgba(8, 11, 18, 0.84);
+  backdrop-filter: blur(4px);
+  color: #f8fafc;
+  padding: 5px 14px;
+  border-radius: 8px;
+  font-size: clamp(14px, 1.85vw, 21px);
+  font-weight: 600;
+  line-height: 1.38;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.subtitle-line .sub-orig-hint {
+  display: block;
+  font-size: 0.72em;
+  color: #93c5fd;
+  font-weight: 500;
+  margin-bottom: 1px;
+}
+
 .webview-stage,
 .youtube-stage {
   width: 100%;

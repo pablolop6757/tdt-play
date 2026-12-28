@@ -54,6 +54,10 @@
 
         <div class="player-controls">
           <div id="signal-selector" class="signal-group hidden"></div>
+          <select id="subtitle-select" class="select-compact hidden" title="Subtítulos originales y traducidos al español">
+            <option value="off">💬 Subtítulos: No</option>
+          </select>
+          <button id="btn-yt-subs" class="btn btn-secondary btn-sm hidden" title="Activar subtítulos traducidos al español en YouTube">💬 Sub ES</button>
           <select id="quality-select" class="select-compact hidden" title="Calidad de vídeo">
             <option value="-1">Calidad: Auto</option>
           </select>
@@ -62,13 +66,15 @@
           <button id="btn-fav-current" class="btn btn-secondary btn-sm" title="Añadir/quitar de favoritos">☆</button>
           <button id="btn-pip" class="btn btn-secondary btn-sm" title="Ventana flotante (Picture-in-Picture)">🪟 PiP</button>
           <button id="btn-reload-stream" class="btn btn-secondary btn-sm" title="Recargar señal">🔄</button>
+          <button id="btn-mark-dead" class="btn btn-secondary btn-sm" title="Marcar sin señal / en negro y ocultar de En directo">🚫 Sin señal</button>
           <button id="btn-open-official" class="btn btn-secondary btn-sm" title="Abrir en ventana oficial con sesión">🌐 Oficial</button>
           <button id="btn-close-player" class="btn btn-danger-ghost" title="Cerrar reproductor (Esc)">✕</button>
         </div>
       </div>
 
       <div class="video-stage" id="video-stage">
-        <video id="video-player" controls autoplay playsinline></video>
+        <video id="video-player" controls autoplay playsinline crossorigin="anonymous"></video>
+        <div id="subtitle-overlay" class="subtitle-overlay hidden"></div>
         <div id="youtube-stage" class="youtube-stage hidden"></div>
         <div id="webview-stage" class="webview-stage hidden"></div>
         <div id="radio-stage" class="radio-stage hidden">

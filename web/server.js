@@ -70,9 +70,13 @@ const ALLOWED_STREAMING_REGEX = /gerard\s*romero|jijantes|chiringuito|tertulia|k
 
 const LIVE_STATUS_TTL_MS = 4 * 60 * 1000;
 const liveStatusState = {
-  tv: { map: {}, checking: false, lastRun: 0, checked: 0, total: 0 },
-  radio: { map: {}, checking: false, lastRun: 0, checked: 0, total: 0 }
+  tv: { map: {}, healthyStreams: {}, manualDead: new Set(), checking: false, lastRun: 0, checked: 0, total: 0 },
+  radio: { map: {}, healthyStreams: {}, manualDead: new Set(), checking: false, lastRun: 0, checked: 0, total: 0 },
+  intl: new Map()
 };
+
+const translationCache = new Map();
+const MAX_TRANSLATION_CACHE = 4000;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -141,7 +145,7 @@ function validateExternalUrl(rawUrl) {
   return parsed;
 }
 
-function fetchBuffer(urlStr, redirectsLeft = 5) {
+function fetchBuffer(urlStr, redirectsLeft = 5, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
@@ -156,7 +160,9 @@ function fetchBuffer(urlStr, redirectsLeft = 5) {
       {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept: '*/*'
+          Accept: '*/*',
+          Referer: `${parsed.origin}/`,
+          ...extraHeaders
         },
         timeout: 15000
       },
@@ -165,7 +171,7 @@ function fetchBuffer(urlStr, redirectsLeft = 5) {
         if ([301, 302, 303, 307, 308].includes(status) && upstream.headers.location && redirectsLeft > 0) {
           upstream.resume();
           const nextUrl = new URL(upstream.headers.location, parsed).toString();
-          resolve(fetchBuffer(nextUrl, redirectsLeft - 1));
+          resolve(fetchBuffer(nextUrl, redirectsLeft - 1, extraHeaders));
           return;
         }
         const chunks = [];
@@ -185,6 +191,78 @@ function fetchBuffer(urlStr, redirectsLeft = 5) {
     });
     req.on('error', reject);
   });
+}
+
+function extractTwitchChannel(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.hostname.includes('player.twitch.tv')) {
+      return u.searchParams.get('channel') || null;
+    }
+    if (u.hostname.includes('twitch.tv')) {
+      const seg = u.pathname.replace(/^\/+/, '').split('/')[0];
+      return seg || null;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function classifyStreamOption(rawFormat, rawUrl, mediaType) {
+  const fmt = String(rawFormat || 'm3u8').toLowerCase();
+  const url = String(rawUrl || '').trim();
+
+  const twitchChannel = extractTwitchChannel(url);
+  if (twitchChannel) {
+    return {
+      format: 'twitch',
+      url,
+      twitchChannel,
+      embedUrl: `https://player.twitch.tv/?channel=${encodeURIComponent(twitchChannel)}&parent=127.0.0.1&parent=localhost&autoplay=true`
+    };
+  }
+
+  const isYt = fmt === 'youtube' || /(?:youtube\.com|youtu\.be)\//i.test(url);
+  if (isYt) {
+    return {
+      format: 'youtube',
+      url,
+      embedUrl: toYoutubeEmbedUrl(url)
+    };
+  }
+
+  const isM3u8Url = /\.m3u8(\?|$)/i.test(url) || /\/hls\//i.test(url);
+  if (fmt === 'm3u8' || isM3u8Url) {
+    return {
+      format: 'm3u8',
+      url,
+      embedUrl: null
+    };
+  }
+
+  if (mediaType === 'radio') {
+    return {
+      format: 'stream',
+      url,
+      embedUrl: null
+    };
+  }
+
+  // Direct HTTP MPEG-TS / Icecast stream with credentials or port vs HTML web player embed
+  if (/:\d{3,5}\//.test(url) || /\.(?:ts|mp4|aac|mp3)(\?|$)/i.test(url)) {
+    return {
+      format: 'stream',
+      url,
+      embedUrl: null
+    };
+  }
+
+  return {
+    format: 'embed',
+    url,
+    embedUrl: url
+  };
 }
 
 function toYoutubeEmbedUrl(rawUrl) {
@@ -237,23 +315,17 @@ function normalizeTdtChannels(rawJson, type) {
 
       const extraInfo = Array.isArray(ch.extra_info) ? ch.extra_info.map((x) => String(x).toUpperCase()) : [];
       const rawOptions = Array.isArray(ch.options) ? ch.options : [];
-      const streams = rawOptions
+      const allClassified = rawOptions
         .filter((o) => o && typeof o.url === 'string' && /^https?:\/\//i.test(o.url))
-        .map((o) => {
-          const fmt = String(o.format || 'm3u8').toLowerCase();
-          const url = o.url.trim();
-          const isYt = fmt === 'youtube' || /(?:youtube\.com|youtu\.be)\//i.test(url);
-          return {
-            format: isYt ? 'youtube' : fmt,
-            url,
-            embedUrl: isYt ? toYoutubeEmbedUrl(url) : null,
-            res: o.res || null
-          };
-        });
+        .map((o) => ({
+          ...classifyStreamOption(o.format, o.url, type),
+          res: o.res || null,
+          hasUnresolvedMacros: /\[(DEVICE_ID|IP|APP_BUNDLE|IFA_TYPE|UA)\]/i.test(o.url)
+        }));
 
-      const playableStreams = streams.filter((s) =>
-        s.format === 'm3u8' || s.format === 'stream' || s.format === 'youtube' || /\.m3u8(\?|$)/i.test(s.url) || type === 'radio'
-      );
+      // Prefer clean streams without unresolved ad-server macros when clean options exist
+      const cleanStreams = allClassified.filter((s) => !s.hasUnresolvedMacros);
+      const playableStreams = (cleanStreams.length > 0 ? cleanStreams : allClassified).map(({ hasUnresolvedMacros, ...rest }) => rest);
 
       // Skip channels marked NOEM ("No emite en directo online", e.g. DMAX, DKISS, VEO7, Ten) when they have no streams
       if (playableStreams.length === 0 && extraInfo.includes('NOEM')) {
@@ -415,13 +487,13 @@ async function getInternationalChannels(countryCode, type = 'tv', forceRefresh =
   return data;
 }
 
-function probeUrlSnippet(urlStr, timeoutMs = 4500, maxBytes = 250000) {
+function probeUrlSnippet(urlStr, timeoutMs = 4500, maxBytes = 250000, extraHeaders = {}) {
   return new Promise((resolve) => {
     let parsed;
     try {
       parsed = validateExternalUrl(urlStr);
     } catch {
-      return resolve({ ok: false, status: 0, text: '' });
+      return resolve({ ok: false, status: 0, text: '', bytes: 0, finalUrl: urlStr });
     }
     const client = parsed.protocol === 'https:' ? https : http;
     let settled = false;
@@ -436,7 +508,9 @@ function probeUrlSnippet(urlStr, timeoutMs = 4500, maxBytes = 250000) {
       {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8'
+          'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+          Referer: `${parsed.origin}/`,
+          ...extraHeaders
         },
         timeout: timeoutMs
       },
@@ -445,12 +519,12 @@ function probeUrlSnippet(urlStr, timeoutMs = 4500, maxBytes = 250000) {
         if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
           res.resume();
           const next = new URL(res.headers.location, parsed).toString();
-          probeUrlSnippet(next, timeoutMs, maxBytes).then(done);
+          probeUrlSnippet(next, timeoutMs, maxBytes, extraHeaders).then(done);
           return;
         }
         if (status < 200 || status >= 400) {
           res.resume();
-          done({ ok: false, status, text: '' });
+          done({ ok: false, status, text: '', bytes: 0, finalUrl: parsed.toString() });
           return;
         }
         const chunks = [];
@@ -460,49 +534,143 @@ function probeUrlSnippet(urlStr, timeoutMs = 4500, maxBytes = 250000) {
           bytes += c.length;
           if (bytes >= maxBytes) {
             res.destroy();
-            done({ ok: true, status, text: Buffer.concat(chunks).toString('utf8') });
+            done({ ok: true, status, text: Buffer.concat(chunks).toString('utf8'), bytes, finalUrl: parsed.toString() });
           }
         });
-        res.on('end', () => done({ ok: true, status, text: Buffer.concat(chunks).toString('utf8') }));
-        res.on('error', () => done({ ok: bytes > 0, status, text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('end', () => done({ ok: true, status, text: Buffer.concat(chunks).toString('utf8'), bytes, finalUrl: parsed.toString() }));
+        res.on('error', () => done({ ok: bytes > 0, status, text: Buffer.concat(chunks).toString('utf8'), bytes, finalUrl: parsed.toString() }));
       }
     );
-    req.on('timeout', () => { req.destroy(); done({ ok: false, status: 0, text: '' }); });
-    req.on('error', () => done({ ok: false, status: 0, text: '' }));
+    req.on('timeout', () => { req.destroy(); done({ ok: false, status: 0, text: '', bytes: 0, finalUrl: parsed.toString() }); });
+    req.on('error', () => done({ ok: false, status: 0, text: '', bytes: 0, finalUrl: parsed.toString() }));
   });
 }
 
-async function checkSingleChannelLive(ch) {
-  if (!ch) return true;
-  if (ch.isPrivateWeb) {
-    // Check Twitch live status if private web points to twitch.tv
-    if (/twitch\.tv\//i.test(ch.web)) {
-      const r = await probeUrlSnippet(ch.web, 5000, 300000);
-      if (!r.ok) return false;
-      return /"isLiveBroadcast"\s*:\s*true/i.test(r.text);
+function checkTwitchUserLive(username) {
+  return new Promise((resolve) => {
+    if (!username) return resolve(false);
+    const previewUrl = `https://static-cdn.jtvnw.net/previews-ttv/live_user_${encodeURIComponent(username.toLowerCase())}-320x180.jpg`;
+    const req = https.get(previewUrl, { timeout: 4000 }, (res) => {
+      res.resume();
+      const loc = String(res.headers.location || '');
+      if (res.statusCode === 200 && !loc.includes('404_preview')) {
+        resolve(true);
+      } else {
+        resolve(false);
+      }
+    });
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.on('error', () => resolve(false));
+  });
+}
+
+async function verifyHlsStreamDeep(streamUrl, mediaType) {
+  // 1. Fetch full master/media playlist (up to 512 KB for long DVR windows)
+  const m1 = await probeUrlSnippet(streamUrl, 4500, 512 * 1024);
+  if (!m1.ok || !m1.text.includes('#EXTM3U')) return false;
+
+  let mediaText = m1.text;
+  let mediaBaseUrl = m1.finalUrl || streamUrl;
+
+  // 2. If master playlist (#EXT-X-STREAM-INF), pick a compatible variant (prefer avc1 over hev1/hvc1)
+  if (mediaText.includes('#EXT-X-STREAM-INF')) {
+    const rawLines = mediaText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const variants = [];
+    for (let i = 0; i < rawLines.length; i += 1) {
+      if (rawLines[i].startsWith('#EXT-X-STREAM-INF:')) {
+        const info = rawLines[i];
+        const nextUri = rawLines.slice(i + 1).find((l) => !l.startsWith('#'));
+        if (nextUri) {
+          const isHevcOnly = /CODECS="[^"]*(?:hev1|hvc1)/i.test(info) && !/avc1/i.test(info);
+          const hasVideo = !/CODECS="mp4a[^"]*"/i.test(info) || /RESOLUTION=/i.test(info);
+          variants.push({ uri: nextUri, isHevcOnly, hasVideo });
+        }
+      }
     }
-    return true;
+    if (variants.length === 0) return false;
+    // If TV channel only offers HEVC without H.264, Chromium often shows black screen with audio only
+    const chosen = variants.find((v) => !v.isHevcOnly && (mediaType === 'radio' || v.hasVideo)) || variants.find((v) => !v.isHevcOnly);
+    if (!chosen) return false;
+
+    let variantUrl;
+    try {
+      variantUrl = new URL(chosen.uri, mediaBaseUrl).toString();
+    } catch {
+      return false;
+    }
+    const m2 = await probeUrlSnippet(variantUrl, 4500, 512 * 1024);
+    if (!m2.ok || !m2.text.includes('#EXTM3U')) return false;
+    mediaText = m2.text;
+    mediaBaseUrl = m2.finalUrl || variantUrl;
   }
 
-  for (const s of ch.streams || []) {
-    if (s.format === 'youtube') {
-      const r = await probeUrlSnippet(s.url, 5500, 350000);
-      if (r.ok && /"isLive"\s*:\s*true|"isLiveNow"\s*:\s*true/i.test(r.text)) {
-        return true;
-      }
-      continue;
-    }
-    // HLS / audio stream check
-    const r = await probeUrlSnippet(s.url, 3800, 4096);
-    if (r.ok) {
-      if (s.format === 'm3u8' || /\.m3u8(\?|$)/i.test(s.url)) {
-        if (r.text.includes('#EXTM3U')) return true;
-      } else {
-        return true;
-      }
-    }
+  // 3. Reject finished VOD / off-air static playlists (#EXT-X-ENDLIST)
+  if (mediaText.includes('#EXT-X-ENDLIST')) return false;
+
+  // 4. Verify at least one real media segment exists and actually responds with bytes
+  const segLines = mediaText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'));
+
+  if (segLines.length === 0) return false;
+
+  let lastSegUrl;
+  try {
+    lastSegUrl = new URL(segLines[segLines.length - 1], mediaBaseUrl).toString();
+  } catch {
+    return false;
   }
-  return false;
+
+  const segProbe = await probeUrlSnippet(lastSegUrl, 4000, 2048, { Range: 'bytes=0-2047' });
+  if (!segProbe.ok || segProbe.bytes < 64) return false;
+
+  return true;
+}
+
+async function verifySingleStreamOption(s, mediaType) {
+  if (!s || !s.url) return false;
+  if (s.format === 'twitch') {
+    return checkTwitchUserLive(s.twitchChannel || extractTwitchChannel(s.url));
+  }
+  if (s.format === 'youtube') {
+    const r = await probeUrlSnippet(s.url, 5500, 380000);
+    if (!r.ok) return false;
+    if (/LIVE_STREAM_OFFLINE|"status"\s*:\s*"LIVE_STREAM_OFFLINE"/i.test(r.text)) return false;
+    return /"isLive"\s*:\s*true|"isLiveNow"\s*:\s*true/i.test(r.text);
+  }
+  if (s.format === 'm3u8') {
+    return verifyHlsStreamDeep(s.url, mediaType);
+  }
+  if (s.format === 'embed') {
+    const r = await probeUrlSnippet(s.url, 4500, 32768);
+    if (!r.ok || r.bytes < 120) return false;
+    if (/no\s+hay\s+emisi[oó]n|stream\s+offline|404\s+not\s+found/i.test(r.text)) return false;
+    return true;
+  }
+  // Direct audio / TS stream
+  const r = await probeUrlSnippet(s.url, 4000, 2048);
+  return r.ok && r.bytes >= 64;
+}
+
+async function checkSingleChannelHealth(ch) {
+  if (!ch) return { isLive: false, healthyIndices: [] };
+  if (ch.isPrivateWeb) {
+    const tc = extractTwitchChannel(ch.web);
+    if (tc) {
+      const ok = await checkTwitchUserLive(tc);
+      return { isLive: ok, healthyIndices: ok ? [0] : [] };
+    }
+    return { isLive: true, healthyIndices: [0] };
+  }
+
+  const healthyIndices = [];
+  const streams = ch.streams || [];
+  for (let i = 0; i < streams.length; i += 1) {
+    const ok = await verifySingleStreamOption(streams[i], ch.type);
+    if (ok) healthyIndices.push(i);
+  }
+  return { isLive: healthyIndices.length > 0, healthyIndices };
 }
 
 async function runLiveStatusScan(type = 'tv', force = false) {
@@ -511,6 +679,10 @@ async function runLiveStatusScan(type = 'tv', force = false) {
   if (st.checking) return;
   if (!force && st.lastRun > 0 && Date.now() - st.lastRun < LIVE_STATUS_TTL_MS) return;
 
+  if (force) {
+    st.manualDead.clear();
+  }
+
   st.checking = true;
   try {
     const data = await getChannels(key, false);
@@ -518,14 +690,21 @@ async function runLiveStatusScan(type = 'tv', force = false) {
     st.total = list.length;
     st.checked = 0;
 
-    const concurrency = 14;
+    const concurrency = 16;
     let cursor = 0;
 
     async function worker() {
       while (cursor < list.length) {
         const ch = list[cursor++];
-        const isLive = await checkSingleChannelLive(ch);
-        st.map[ch.id] = isLive;
+        if (st.manualDead.has(ch.id)) {
+          st.map[ch.id] = false;
+          st.healthyStreams[ch.id] = [];
+          st.checked += 1;
+          continue;
+        }
+        const res = await checkSingleChannelHealth(ch);
+        st.map[ch.id] = res.isLive;
+        st.healthyStreams[ch.id] = res.healthyIndices;
         st.checked += 1;
       }
     }
@@ -537,6 +716,126 @@ async function runLiveStatusScan(type = 'tv', force = false) {
   } finally {
     st.checking = false;
   }
+}
+
+async function runIntlLiveStatusScan(countryCode, type = 'tv', force = false) {
+  const key = `${type === 'radio' ? 'radio' : 'tv'}:${String(countryCode || '').toLowerCase()}`;
+  let st = liveStatusState.intl.get(key);
+  if (!st) {
+    st = { map: {}, healthyStreams: {}, checking: false, lastRun: 0, checked: 0, total: 0 };
+    liveStatusState.intl.set(key, st);
+  }
+  if (st.checking) return st;
+  if (!force && st.lastRun > 0 && Date.now() - st.lastRun < LIVE_STATUS_TTL_MS) return st;
+
+  st.checking = true;
+  try {
+    const data = await getInternationalChannels(countryCode, type, false);
+    const list = data.channels || [];
+    st.total = list.length;
+    st.checked = 0;
+    const concurrency = 16;
+    let cursor = 0;
+    async function worker() {
+      while (cursor < list.length) {
+        const ch = list[cursor++];
+        const res = await checkSingleChannelHealth(ch);
+        st.map[ch.id] = res.isLive;
+        st.healthyStreams[ch.id] = res.healthyIndices;
+        st.checked += 1;
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, () => worker()));
+    st.lastRun = Date.now();
+  } catch {
+    // ignore
+  } finally {
+    st.checking = false;
+  }
+  return st;
+}
+
+function cacheTranslation(cacheKey, value) {
+  if (translationCache.size >= MAX_TRANSLATION_CACHE) {
+    const oldestKey = translationCache.keys().next().value;
+    if (oldestKey) translationCache.delete(oldestKey);
+  }
+  translationCache.set(cacheKey, value);
+}
+
+async function translateFallbackMyMemory(text, sourceLang = 'auto', targetLang = 'es') {
+  const sl = sourceLang && sourceLang !== 'auto' ? sourceLang : 'ca';
+  const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(`${sl}|${targetLang}`)}`;
+  try {
+    const res = await fetchBuffer(url, 3);
+    if (res.status < 200 || res.status >= 300) return text;
+    const parsed = JSON.parse(res.body.toString('utf8'));
+    const tr = parsed && parsed.responseData && parsed.responseData.translatedText;
+    return typeof tr === 'string' && tr.trim() ? tr.trim() : text;
+  } catch {
+    return text;
+  }
+}
+
+async function translateBatch(texts, sourceLang = 'auto', targetLang = 'es') {
+  const arr = Array.isArray(texts) ? texts.slice(0, 30).map((t) => String(t || '').trim()) : [];
+  if (arr.length === 0) return [];
+
+  const results = new Array(arr.length);
+  const missingIndices = [];
+  const missingTexts = [];
+
+  for (let i = 0; i < arr.length; i += 1) {
+    const clean = arr[i];
+    if (!clean) {
+      results[i] = '';
+      continue;
+    }
+    const key = `${sourceLang}:${targetLang}:${clean}`;
+    if (translationCache.has(key)) {
+      results[i] = translationCache.get(key);
+    } else {
+      missingIndices.push(i);
+      missingTexts.push(clean);
+    }
+  }
+
+  if (missingTexts.length === 0) return results;
+
+  const sl = encodeURIComponent(sourceLang || 'auto');
+  const tl = encodeURIComponent(targetLang || 'es');
+  const qParams = missingTexts.map((t) => `q=${encodeURIComponent(t)}`).join('&');
+  const url = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=${sl}&tl=${tl}&${qParams}`;
+
+  try {
+    const res = await fetchBuffer(url, 3);
+    if (res.status >= 200 && res.status < 300) {
+      const parsed = JSON.parse(res.body.toString('utf8'));
+      if (Array.isArray(parsed)) {
+        for (let j = 0; j < missingTexts.length; j += 1) {
+          const item = parsed[j];
+          const translated = Array.isArray(item)
+            ? String(item[0] || missingTexts[j]).trim()
+            : (typeof item === 'string' ? item.trim() : missingTexts[j]);
+          const origIdx = missingIndices[j];
+          results[origIdx] = translated || missingTexts[j];
+          cacheTranslation(`${sourceLang}:${targetLang}:${missingTexts[j]}`, results[origIdx]);
+        }
+        return results;
+      }
+    }
+  } catch {
+    // fallback below
+  }
+
+  // Secondary fallback via MyMemory
+  for (let j = 0; j < missingTexts.length; j += 1) {
+    const tr = await translateFallbackMyMemory(missingTexts[j], sourceLang, targetLang);
+    const origIdx = missingIndices[j];
+    results[origIdx] = tr;
+    cacheTranslation(`${sourceLang}:${targetLang}:${missingTexts[j]}`, tr);
+  }
+  return results;
 }
 
 async function getChannels(type = 'tv', forceRefresh = false) {
@@ -723,14 +1022,15 @@ async function handleProxy(res, targetUrl) {
     return;
   }
 
-  // Stream binary media segments (.ts, .m4s, audio) directly
+  // Stream binary media segments (.ts, .m4s, .webvtt, audio) directly
   const client = parsed.protocol === 'https:' ? https : http;
   const req = client.get(
     parsed,
     {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        Accept: '*/*'
+        Accept: '*/*',
+        Referer: `${parsed.origin}/`
       },
       timeout: 15000
     },
@@ -804,6 +1104,27 @@ async function handleApi(req, res, parsedUrl) {
     if (pathname === '/api/live-status' && method === 'GET') {
       const type = searchParams.get('type') === 'radio' ? 'radio' : 'tv';
       const force = searchParams.get('refresh') === '1';
+      const country = searchParams.get('country');
+      if (country) {
+        const key = `${type}:${String(country).toLowerCase()}`;
+        let st = liveStatusState.intl.get(key);
+        if (!st || (!st.checking && (force || st.lastRun === 0 || Date.now() - st.lastRun >= LIVE_STATUS_TTL_MS))) {
+          runIntlLiveStatusScan(country, type, force);
+          st = liveStatusState.intl.get(key) || { checking: true, checked: 0, total: 0, lastRun: 0, map: {}, healthyStreams: {} };
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          type,
+          country,
+          checking: st.checking,
+          checked: st.checked,
+          total: st.total,
+          lastRun: st.lastRun,
+          statuses: st.map,
+          healthyStreams: st.healthyStreams
+        });
+      }
+
       const st = liveStatusState[type];
       if (!st.checking && (force || st.lastRun === 0 || Date.now() - st.lastRun >= LIVE_STATUS_TTL_MS)) {
         runLiveStatusScan(type, force);
@@ -815,8 +1136,44 @@ async function handleApi(req, res, parsedUrl) {
         checked: st.checked,
         total: st.total,
         lastRun: st.lastRun,
-        statuses: st.map
+        statuses: st.map,
+        healthyStreams: st.healthyStreams
       });
+    }
+
+    if (pathname === '/api/live-status/mark' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const id = typeof body.id === 'string' ? body.id : '';
+      const type = body.type === 'radio' ? 'radio' : 'tv';
+      const live = Boolean(body.live);
+      if (id) {
+        const st = liveStatusState[type];
+        st.map[id] = live;
+        if (!live) {
+          st.manualDead.add(id);
+          st.healthyStreams[id] = [];
+        } else {
+          st.manualDead.delete(id);
+        }
+        if (body.country) {
+          const ikey = `${type}:${String(body.country).toLowerCase()}`;
+          const ist = liveStatusState.intl.get(ikey);
+          if (ist) {
+            ist.map[id] = live;
+            if (!live) ist.healthyStreams[id] = [];
+          }
+        }
+      }
+      return sendJson(res, 200, { ok: true, id, live });
+    }
+
+    if (pathname === '/api/translate' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const texts = Array.isArray(body.texts) ? body.texts : [];
+      const sourceLang = typeof body.sourceLang === 'string' ? body.sourceLang : 'auto';
+      const targetLang = typeof body.targetLang === 'string' ? body.targetLang : 'es';
+      const translations = await translateBatch(texts, sourceLang, targetLang);
+      return sendJson(res, 200, { ok: true, translations });
     }
 
     if (pathname === '/api/proxy' && method === 'GET') {

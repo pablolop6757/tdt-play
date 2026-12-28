@@ -23,9 +23,13 @@ const state = {
   type: 'tv',
   channels: [],
   liveMap: {},
+  healthyStreams: {},
   livePollTimer: null,
   intlCountries: [],
   intlChannels: [],
+  intlLiveMap: {},
+  intlHealthyStreams: {},
+  intlPollTimer: null,
   selectedCommunity: 'all',
   selectedCountry: 'pt',
   favorites: new Set(),
@@ -33,7 +37,14 @@ const state = {
   search: '',
   currentChannel: null,
   currentStreamIdx: 0,
-  hls: null
+  hls: null,
+  blackWatchdogTimers: [],
+  blackSampleCount: 0,
+  subMode: 'off', // 'off' | 'orig:<idx>' | 'es:<idx>'
+  subTracks: [],  // [{ kind: 'hls'|'native', index, name, lang }]
+  subTranslateCache: new Map(),
+  subPendingSet: new Set(),
+  ytSubsEs: false
 };
 
 const $ = (id) => document.getElementById(id);
@@ -43,7 +54,7 @@ function showToast(msg, type = 'info') {
   el.className = `toast ${type}`;
   el.textContent = msg;
   $('toast-container').appendChild(el);
-  setTimeout(() => el.remove(), 4000);
+  setTimeout(() => el.remove(), 4200);
 }
 
 function escapeHtml(s) {
@@ -104,7 +115,20 @@ async function toggleFavorite(channelId) {
 
 function isChannelOffline(ch) {
   if (!ch) return false;
+  if (ch.country) {
+    return state.intlLiveMap[ch.id] === false;
+  }
   return state.liveMap[ch.id] === false;
+}
+
+function getHealthyIndicesForChannel(ch) {
+  if (!ch || !ch.streams) return [];
+  const map = ch.country ? state.intlHealthyStreams : state.healthyStreams;
+  const known = map[ch.id];
+  if (Array.isArray(known) && known.length > 0) {
+    return known.filter((idx) => idx >= 0 && idx < ch.streams.length);
+  }
+  return ch.streams.map((_, i) => i);
 }
 
 function getOfflineCount() {
@@ -138,7 +162,7 @@ function renderCategories() {
 function getCommunitiesList() {
   const counts = new Map();
   for (const ch of state.channels) {
-    if (!NATIONAL_SET.has(ch.category)) {
+    if (!NATIONAL_SET.has(ch.category) && !isChannelOffline(ch)) {
       counts.set(ch.category, (counts.get(ch.category) || 0) + 1);
     }
   }
@@ -179,14 +203,16 @@ function getActiveChannelPool() {
 function getFilteredChannels() {
   const q = state.search.trim().toLowerCase();
   if (state.activeCategory === 'internacional') {
-    return state.intlChannels.filter((ch) => !q || `${ch.name} ${ch.category}`.toLowerCase().includes(q));
+    return state.intlChannels.filter((ch) => {
+      if (isChannelOffline(ch)) return false;
+      return !q || `${ch.name} ${ch.category}`.toLowerCase().includes(q);
+    });
   }
   return state.channels.filter((ch) => {
     if (q && !`${ch.name} ${ch.category}`.toLowerCase().includes(q)) return false;
 
     const offline = isChannelOffline(ch);
     if (state.activeCategory === 'offline') return offline;
-    // In Favorites, show all favorites with their live/offline badge; in all other live tabs, hide offline channels
     if (state.activeCategory === 'favorites') return state.favorites.has(ch.id);
     if (offline) return false;
 
@@ -220,7 +246,7 @@ function renderChannels() {
   $('channels-count').textContent = `${list.length} canales`;
 
   if (list.length === 0) {
-    grid.innerHTML = '<div class="loading-box">No hay canales en esta vista. Prueba otra categoría o limpia el buscador.</div>';
+    grid.innerHTML = '<div class="loading-box">No hay canales activos en esta vista. Prueba otra categoría o limpia el buscador.</div>';
     return;
   }
 
@@ -269,14 +295,40 @@ async function loadInternationalCountries() {
   }
 }
 
+async function pollIntlLiveStatus(countryCode, force = false) {
+  if (state.intlPollTimer) {
+    clearTimeout(state.intlPollTimer);
+    state.intlPollTimer = null;
+  }
+  try {
+    const data = await apiJson(`/api/live-status?type=${state.type}&country=${encodeURIComponent(countryCode)}${force ? '&refresh=1' : ''}`);
+    if (state.selectedCountry !== countryCode) return;
+    if (data && data.statuses) {
+      state.intlLiveMap = data.statuses;
+      state.intlHealthyStreams = data.healthyStreams || {};
+      if (state.activeCategory === 'internacional') {
+        renderChannels();
+      }
+    }
+    if (data && data.checking) {
+      state.intlPollTimer = setTimeout(() => pollIntlLiveStatus(countryCode, false), 2200);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 async function loadInternationalChannels(countryCode, forceRefresh = false) {
   state.selectedCountry = countryCode;
+  state.intlLiveMap = {};
+  state.intlHealthyStreams = {};
   renderSubSelector();
-  $('channels-grid').innerHTML = '<div class="loading-box">Cargando canales públicos del país...</div>';
+  $('channels-grid').innerHTML = '<div class="loading-box">Cargando y verificando señales del país...</div>';
   try {
     const data = await apiJson(`/api/international/channels?country=${encodeURIComponent(countryCode)}&type=${state.type}${forceRefresh ? '&refresh=1' : ''}`);
     state.intlChannels = data.channels || [];
     renderChannels();
+    pollIntlLiveStatus(countryCode, forceRefresh);
   } catch (err) {
     state.intlChannels = [];
     $('channels-grid').innerHTML = `<div class="loading-box">Error al cargar país: ${escapeHtml(err.message)}</div>`;
@@ -293,13 +345,14 @@ async function pollLiveStatus(force = false) {
     const data = await apiJson(`/api/live-status?type=${state.type}${force ? '&refresh=1' : ''}`);
     if (data && data.statuses) {
       state.liveMap = data.statuses;
+      state.healthyStreams = data.healthyStreams || {};
       renderCategories();
       if (state.activeCategory !== 'internacional') {
         renderChannels();
       }
     }
     if (data && data.checking) {
-      state.livePollTimer = setTimeout(() => pollLiveStatus(false), 2500);
+      state.livePollTimer = setTimeout(() => pollLiveStatus(false), 2200);
     } else {
       state.livePollTimer = setTimeout(() => pollLiveStatus(false), 240000);
     }
@@ -316,12 +369,417 @@ async function loadChannels(forceRefresh = false) {
     renderCategories();
     renderChannels();
     pollLiveStatus(forceRefresh);
-    if (forceRefresh) showToast(`Catálogo actualizado (${state.channels.length} canales). Comprobando directos...`, 'success');
+    if (forceRefresh) showToast(`Catálogo actualizado (${state.channels.length} canales). Limpiando señales caídas...`, 'success');
   } catch (err) {
     $('channels-grid').innerHTML = `<div class="loading-box">Error al cargar canales: ${escapeHtml(err.message)}</div>`;
     showToast(err.message, 'error');
   }
 }
+
+async function markChannelDead(ch, reasonText = 'Sin señal / en negro') {
+  if (!ch) return;
+  if (ch.country) {
+    state.intlLiveMap[ch.id] = false;
+  } else {
+    state.liveMap[ch.id] = false;
+  }
+  renderCategories();
+  renderChannels();
+  showToast(`${ch.name}: ${reasonText} — movido a Sin emisión.`, 'info');
+
+  try {
+    await apiJson('/api/live-status/mark', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: ch.id,
+        type: ch.type || state.type,
+        country: ch.country || null,
+        live: false
+      })
+    });
+  } catch {
+    // ignore
+  }
+}
+
+// ============================================================================
+// Subtitles & Real-Time Translation to Spanish
+// ============================================================================
+
+function isSpanishTrack(lang, name) {
+  const l = String(lang || '').toLowerCase().trim();
+  const n = String(name || '').toLowerCase().trim();
+  if (/^(es|spa|esp)\b/.test(l)) return true;
+  if (/espa[ñn]ol|castellano/.test(n)) return true;
+  return false;
+}
+
+function normalizeSourceLangCode(lang, name) {
+  const l = String(lang || '').toLowerCase().trim();
+  const n = String(name || '').toLowerCase().trim();
+  if (/^(ca|cat)\b/.test(l) || /catal[aà]/i.test(n)) return 'ca';
+  if (/^(eu|eus|baq)\b/.test(l) || /euskera|vasco/i.test(n)) return 'eu';
+  if (/^(gl|glg)\b/.test(l) || /galego|gallego/i.test(n)) return 'gl';
+  if (/^(en|eng)\b/.test(l) || /english|ingl[eé]s/i.test(n)) return 'en';
+  if (/^(fr|fra|fre)\b/.test(l) || /fran[cç]ais|franc[eé]s/i.test(n)) return 'fr';
+  if (/^(pt|por)\b/.test(l) || /portugu[eê]s/i.test(n)) return 'pt';
+  if (/^(it|ita)\b/.test(l) || /italiano/i.test(n)) return 'it';
+  if (/^(de|deu|ger)\b/.test(l) || /deutsch|alem[aá]n/i.test(n)) return 'de';
+  return 'auto';
+}
+
+function clearSubtitleOverlay() {
+  const ov = $('subtitle-overlay');
+  if (ov) {
+    ov.innerHTML = '';
+    ov.classList.add('hidden');
+  }
+}
+
+function stripVttTags(text) {
+  return String(text || '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .trim();
+}
+
+function getActiveNativeTextTrack() {
+  const video = $('video-player');
+  if (!video || !video.textTracks || state.subMode === 'off') return null;
+  const [, rawIdx] = state.subMode.split(':');
+  const trackObj = state.subTracks[Number(rawIdx)];
+  if (!trackObj) return null;
+
+  if (trackObj.kind === 'native' && video.textTracks[trackObj.nativeIndex]) {
+    return { textTrack: video.textTracks[trackObj.nativeIndex], meta: trackObj };
+  }
+
+  // Match hls subtitleTrack to its native video.textTracks counterpart
+  const tracks = Array.from(video.textTracks);
+  const subOrCap = tracks.filter((t) => t.kind === 'subtitles' || t.kind === 'captions');
+  const matched =
+    subOrCap.find((t) => (trackObj.lang && t.language === trackObj.lang) || (trackObj.name && t.label === trackObj.name)) ||
+    subOrCap[trackObj.hlsIndex] ||
+    subOrCap[0];
+  return matched ? { textTrack: matched, meta: trackObj } : null;
+}
+
+async function ensureCuesTranslated(cuesList, sourceLang) {
+  const toTranslate = [];
+  for (const cue of cuesList) {
+    if (!cue) continue;
+    if (typeof cue._origText !== 'string') {
+      cue._origText = stripVttTags(cue.text);
+    }
+    const clean = cue._origText;
+    if (!clean) continue;
+    const cacheKey = `${sourceLang}:${clean}`;
+    if (state.subTranslateCache.has(cacheKey)) {
+      cue._esText = state.subTranslateCache.get(cacheKey);
+      if (document.pictureInPictureElement && state.subMode.startsWith('es:')) {
+        cue.text = cue._esText;
+      }
+    } else if (!state.subPendingSet.has(cacheKey)) {
+      state.subPendingSet.add(cacheKey);
+      toTranslate.push({ clean, cacheKey });
+    }
+  }
+
+  if (toTranslate.length === 0) return;
+
+  try {
+    const uniqueTexts = Array.from(new Set(toTranslate.map((x) => x.clean)));
+    const res = await apiJson('/api/translate', {
+      method: 'POST',
+      body: JSON.stringify({
+        texts: uniqueTexts,
+        sourceLang,
+        targetLang: 'es'
+      })
+    });
+    const translations = Array.isArray(res.translations) ? res.translations : [];
+    uniqueTexts.forEach((orig, idx) => {
+      const tr = translations[idx] || orig;
+      state.subTranslateCache.set(`${sourceLang}:${orig}`, tr);
+    });
+
+    for (const cue of cuesList) {
+      if (cue && cue._origText) {
+        const tr = state.subTranslateCache.get(`${sourceLang}:${cue._origText}`);
+        if (tr) {
+          cue._esText = tr;
+          if (document.pictureInPictureElement && state.subMode.startsWith('es:')) {
+            cue.text = tr;
+          }
+        }
+      }
+    }
+    renderActiveSubtitlesNow();
+  } catch {
+    // fallback silently to original text
+  } finally {
+    toTranslate.forEach((x) => state.subPendingSet.delete(x.cacheKey));
+  }
+}
+
+function renderActiveSubtitlesNow() {
+  if (state.subMode === 'off') {
+    clearSubtitleOverlay();
+    return;
+  }
+
+  const active = getActiveNativeTextTrack();
+  if (!active || !active.textTrack) {
+    clearSubtitleOverlay();
+    return;
+  }
+
+  const { textTrack, meta } = active;
+  const translateToEs = state.subMode.startsWith('es:');
+  const inPip = Boolean(document.pictureInPictureElement);
+
+  textTrack.mode = inPip ? 'showing' : 'hidden';
+
+  const activeCues = textTrack.activeCues ? Array.from(textTrack.activeCues) : [];
+  if (activeCues.length === 0) {
+    clearSubtitleOverlay();
+    return;
+  }
+
+  const sourceLang = normalizeSourceLangCode(meta.lang, meta.name);
+
+  if (translateToEs) {
+    const missing = activeCues.filter((c) => !c._esText);
+    if (missing.length > 0) {
+      ensureCuesTranslated(missing, sourceLang);
+    }
+  }
+
+  if (inPip) {
+    for (const cue of activeCues) {
+      if (typeof cue._origText !== 'string') cue._origText = stripVttTags(cue.text);
+      cue.text = translateToEs ? (cue._esText || cue._origText) : cue._origText;
+    }
+    clearSubtitleOverlay();
+    return;
+  }
+
+  const linesHtml = activeCues
+    .map((cue) => {
+      if (typeof cue._origText !== 'string') cue._origText = stripVttTags(cue.text);
+      const display = translateToEs ? (cue._esText || cue._origText) : cue._origText;
+      if (!display) return '';
+      return `<div class="subtitle-line">${escapeHtml(display).replace(/\n/g, '<br/>')}</div>`;
+    })
+    .filter(Boolean)
+    .join('');
+
+  const ov = $('subtitle-overlay');
+  if (!linesHtml) {
+    clearSubtitleOverlay();
+  } else {
+    ov.innerHTML = linesHtml;
+    ov.classList.remove('hidden');
+  }
+}
+
+function prefetchTrackTranslations() {
+  if (!state.subMode.startsWith('es:')) return;
+  const active = getActiveNativeTextTrack();
+  if (!active || !active.textTrack || !active.textTrack.cues) return;
+  const sourceLang = normalizeSourceLangCode(active.meta.lang, active.meta.name);
+  const allCues = Array.from(active.textTrack.cues).slice(-16);
+  ensureCuesTranslated(allCues, sourceLang);
+}
+
+function attachTrackListeners() {
+  const video = $('video-player');
+  if (!video || !video.textTracks) return;
+  Array.from(video.textTracks).forEach((tt) => {
+    if (tt._tdtBound) return;
+    tt._tdtBound = true;
+    tt.addEventListener('cuechange', () => {
+      renderActiveSubtitlesNow();
+    });
+  });
+}
+
+function rebuildSubtitleDropdown() {
+  const sel = $('subtitle-select');
+  const video = $('video-player');
+  const tracks = [];
+
+  if (state.hls && Array.isArray(state.hls.subtitleTracks) && state.hls.subtitleTracks.length > 0) {
+    state.hls.subtitleTracks.forEach((t, i) => {
+      tracks.push({
+        kind: 'hls',
+        hlsIndex: i,
+        name: t.name || t.lang || `Pista ${i + 1}`,
+        lang: t.lang || ''
+      });
+    });
+  } else if (video && video.textTracks && video.textTracks.length > 0) {
+    Array.from(video.textTracks).forEach((t, i) => {
+      if (t.kind === 'subtitles' || t.kind === 'captions') {
+        tracks.push({
+          kind: 'native',
+          nativeIndex: i,
+          name: t.label || t.language || `CC ${i + 1}`,
+          lang: t.language || ''
+        });
+      }
+    });
+  }
+
+  state.subTracks = tracks;
+  if (tracks.length === 0) {
+    sel.classList.add('hidden');
+    sel.innerHTML = '<option value="off">💬 Subtítulos: No</option>';
+    state.subMode = 'off';
+    clearSubtitleOverlay();
+    return;
+  }
+
+  let html = '<option value="off">💬 Subtítulos: Desactivados</option>';
+  tracks.forEach((t, idx) => {
+    const label = escapeHtml(t.name);
+    html += `<option value="orig:${idx}">💬 ${label} (Original)</option>`;
+    if (!isSpanishTrack(t.lang, t.name)) {
+      html += `<option value="es:${idx}">🇪🇸 ${label} → Español (Traducido)</option>`;
+    }
+  });
+
+  const prev = state.subMode;
+  sel.innerHTML = html;
+  if (Array.from(sel.options).some((o) => o.value === prev)) {
+    sel.value = prev;
+  } else {
+    sel.value = 'off';
+    state.subMode = 'off';
+  }
+  sel.classList.remove('hidden');
+  attachTrackListeners();
+}
+
+function applySubtitleSelection(modeValue) {
+  state.subMode = modeValue || 'off';
+  clearSubtitleOverlay();
+  const video = $('video-player');
+  if (video && video.textTracks) {
+    Array.from(video.textTracks).forEach((t) => {
+      t.mode = 'disabled';
+    });
+  }
+
+  if (state.subMode === 'off') {
+    if (state.hls) {
+      state.hls.subtitleDisplay = false;
+      state.hls.subtitleTrack = -1;
+    }
+    return;
+  }
+
+  const [modeKind, rawIdx] = state.subMode.split(':');
+  const trackObj = state.subTracks[Number(rawIdx)];
+  if (!trackObj) return;
+
+  if (trackObj.kind === 'hls' && state.hls) {
+    state.hls.subtitleDisplay = true;
+    state.hls.subtitleTrack = trackObj.hlsIndex;
+  }
+
+  attachTrackListeners();
+  const active = getActiveNativeTextTrack();
+  if (active && active.textTrack) {
+    active.textTrack.mode = document.pictureInPictureElement ? 'showing' : 'hidden';
+    if (modeKind === 'orig') {
+      if (active.textTrack.cues) {
+        Array.from(active.textTrack.cues).forEach((c) => {
+          if (typeof c._origText === 'string') c.text = c._origText;
+        });
+      }
+    } else if (modeKind === 'es') {
+      prefetchTrackTranslations();
+    }
+    renderActiveSubtitlesNow();
+  }
+}
+
+// ============================================================================
+// Black-Screen & Dead-Signal Watchdog
+// ============================================================================
+
+function clearBlackWatchdog() {
+  state.blackWatchdogTimers.forEach((t) => clearTimeout(t));
+  state.blackWatchdogTimers = [];
+  state.blackSampleCount = 0;
+}
+
+function isVideoFramePitchBlack(video) {
+  try {
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = 32;
+    canvas.height = 18;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(video, 0, 0, 32, 18);
+    const data = ctx.getImageData(0, 0, 32, 18).data;
+    const totalPixels = 32 * 18;
+    let blackPixels = 0;
+    let minLum = 255;
+    let maxLum = 0;
+
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (lum < minLum) minLum = lum;
+      if (lum > maxLum) maxLum = lum;
+      if (r < 11 && g < 11 && b < 11) blackPixels += 1;
+    }
+
+    return (blackPixels / totalPixels >= 0.985) && (maxLum - minLum < 8);
+  } catch {
+    return false;
+  }
+}
+
+function startBlackScreenWatchdog(expectedChannelId, expectedStreamIdx) {
+  clearBlackWatchdog();
+  const checkAt = (delayMs, isFinal) => {
+    const timer = setTimeout(() => {
+      const ch = state.currentChannel;
+      if (!ch || ch.id !== expectedChannelId || state.currentStreamIdx !== expectedStreamIdx) return;
+      if (ch.type === 'radio') return;
+      const video = $('video-player');
+      if (!video || video.classList.contains('hidden') || video.paused) return;
+
+      if (isFinal && (video.readyState < 2 || video.videoWidth === 0)) {
+        handleStreamFailure('Este canal emite sin pista de vídeo válida');
+        return;
+      }
+
+      const pitchBlack = isVideoFramePitchBlack(video);
+      if (pitchBlack === true) {
+        state.blackSampleCount += 1;
+        if (isFinal && state.blackSampleCount >= 2) {
+          handleStreamFailure('Señal en negro detectada automáticamente');
+        }
+      } else if (pitchBlack === false) {
+        state.blackSampleCount = 0;
+      }
+    }, delayMs);
+    state.blackWatchdogTimers.push(timer);
+  };
+
+  checkAt(5500, false);
+  checkAt(9500, true);
+}
+
+// ============================================================================
+// Player Control
+// ============================================================================
 
 function destroyWebview() {
   const stage = $('webview-stage');
@@ -337,6 +795,8 @@ function destroyWebview() {
 }
 
 function destroyHls() {
+  clearBlackWatchdog();
+  clearSubtitleOverlay();
   destroyWebview();
   if (state.hls) {
     state.hls.destroy();
@@ -369,10 +829,29 @@ function renderSignalButtons() {
     wrap.innerHTML = '';
     return;
   }
+  const healthy = new Set(getHealthyIndicesForChannel(ch));
   wrap.classList.remove('hidden');
   wrap.innerHTML = ch.streams
-    .map((_, idx) => `<button type="button" class="btn btn-secondary btn-sm ${idx === state.currentStreamIdx ? 'active-sig' : ''}" data-sig="${idx}">Señal ${idx + 1}</button>`)
+    .map((_, idx) => {
+      const deadHint = !healthy.has(idx) ? ' style="opacity:0.45"' : '';
+      return `<button type="button" class="btn btn-secondary btn-sm ${idx === state.currentStreamIdx ? 'active-sig' : ''}" data-sig="${idx}"${deadHint}>Señal ${idx + 1}</button>`;
+    })
     .join('');
+}
+
+function buildYoutubeEmbedWithSubs(embedUrl, enableEsSubs) {
+  if (!embedUrl) return '';
+  try {
+    const u = new URL(embedUrl);
+    if (enableEsSubs) {
+      u.searchParams.set('cc_load_policy', '1');
+      u.searchParams.set('cc_lang_pref', 'es');
+      u.searchParams.set('hl', 'es');
+    }
+    return u.toString();
+  } catch {
+    return embedUrl;
+  }
 }
 
 function playStreamAt(streamIdx) {
@@ -380,26 +859,41 @@ function playStreamAt(streamIdx) {
   if (!ch || !ch.streams || !ch.streams[streamIdx]) return;
 
   state.currentStreamIdx = streamIdx;
+  state.subMode = 'off';
+  state.subTracks = [];
   const stream = ch.streams[streamIdx];
   const proxiedUrl = `/api/proxy?url=${encodeURIComponent(stream.url)}`;
 
   destroyHls();
   $('player-overlay-error').classList.add('hidden');
   $('quality-select').classList.add('hidden');
+  $('subtitle-select').classList.add('hidden');
+  $('btn-yt-subs').classList.add('hidden');
   renderSignalButtons();
 
   const isRadio = ch.type === 'radio';
   const isYoutube = stream.format === 'youtube';
+  const isIframeEmbed = stream.format === 'twitch' || stream.format === 'embed';
 
-  if (isYoutube) {
+  if (isYoutube || isIframeEmbed) {
     $('video-player').classList.add('hidden');
     $('radio-stage').classList.add('hidden');
     $('btn-pip').classList.add('hidden');
-    $('player-status').textContent = `Directo oficial en YouTube · Señal ${streamIdx + 1}`;
+    if (isYoutube) {
+      $('btn-yt-subs').classList.remove('hidden');
+      $('btn-yt-subs').classList.toggle('active-sig', state.ytSubsEs);
+      $('player-status').textContent = `Directo oficial en YouTube · Señal ${streamIdx + 1}`;
+    } else {
+      $('player-status').textContent = `Reproductor embebido · Señal ${streamIdx + 1}`;
+    }
 
-    if (stream.embedUrl) {
+    const targetEmbed = isYoutube
+      ? buildYoutubeEmbedWithSubs(stream.embedUrl, state.ytSubsEs)
+      : (stream.embedUrl || stream.url);
+
+    if (targetEmbed && (!IS_ELECTRON || isYoutube || stream.format === 'twitch')) {
       const ytStage = $('youtube-stage');
-      ytStage.innerHTML = `<iframe src="${escapeHtml(stream.embedUrl)}" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
+      ytStage.innerHTML = `<iframe src="${escapeHtml(targetEmbed)}" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
       ytStage.classList.remove('hidden');
     } else if (IS_ELECTRON) {
       const stage = $('webview-stage');
@@ -424,7 +918,7 @@ function playStreamAt(streamIdx) {
     $('radio-now-title').textContent = `📻 ${ch.name} — en directo`;
     $('player-status').textContent = `Reproduciendo señal ${streamIdx + 1}...`;
     const audio = $('audio-player');
-    if (stream.url.includes('.m3u8') && window.Hls && window.Hls.isSupported()) {
+    if (stream.format === 'm3u8' && window.Hls && window.Hls.isSupported()) {
       const hls = new window.Hls({ lowLatencyMode: true });
       state.hls = hls;
       hls.loadSource(proxiedUrl);
@@ -438,6 +932,7 @@ function playStreamAt(streamIdx) {
       });
     } else {
       audio.src = proxiedUrl;
+      audio.onerror = () => handleStreamFailure();
       audio.play().catch(() => {});
       $('player-status').textContent = `Conectado · Señal ${streamIdx + 1}`;
     }
@@ -451,7 +946,11 @@ function playStreamAt(streamIdx) {
     const hls = new window.Hls({
       enableWorker: true,
       lowLatencyMode: true,
-      backBufferLength: 30
+      backBufferLength: 30,
+      enableWebVTT: true,
+      enableIMSC1: true,
+      enableCEA708Captions: true,
+      renderTextTracksNatively: true
     });
     state.hls = hls;
     hls.loadSource(proxiedUrl);
@@ -467,6 +966,18 @@ function playStreamAt(streamIdx) {
         sel.value = '-1';
         sel.classList.remove('hidden');
       }
+      setTimeout(rebuildSubtitleDropdown, 350);
+      startBlackScreenWatchdog(ch.id, streamIdx);
+    });
+
+    hls.on(window.Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
+      rebuildSubtitleDropdown();
+    });
+
+    hls.on(window.Hls.Events.SUBTITLE_FRAG_PROCESSED, () => {
+      attachTrackListeners();
+      prefetchTrackTranslations();
+      renderActiveSubtitlesNow();
     });
 
     hls.on(window.Hls.Events.ERROR, (_ev, data) => {
@@ -482,14 +993,22 @@ function playStreamAt(streamIdx) {
   }
 }
 
-function handleStreamFailure() {
+function handleStreamFailure(customReason) {
+  clearBlackWatchdog();
   const ch = state.currentChannel;
-  if (ch && ch.streams && state.currentStreamIdx + 1 < ch.streams.length) {
-    showToast(`Señal ${state.currentStreamIdx + 1} no responde, probando señal ${state.currentStreamIdx + 2}...`, 'info');
-    playStreamAt(state.currentStreamIdx + 1);
+  if (!ch || !ch.streams) return;
+
+  const healthy = getHealthyIndicesForChannel(ch).filter((i) => i > state.currentStreamIdx);
+  const nextIdx = healthy.length > 0 ? healthy[0] : (state.currentStreamIdx + 1 < ch.streams.length ? state.currentStreamIdx + 1 : -1);
+
+  if (nextIdx !== -1) {
+    showToast(`${customReason || `Señal ${state.currentStreamIdx + 1} sin respuesta`}, cambiando a señal ${nextIdx + 1}...`, 'info');
+    playStreamAt(nextIdx);
     return;
   }
-  showPlayerError('Esta señal no responde ahora mismo (puede tener geobloqueo o estar temporalmente caída).');
+
+  markChannelDead(ch, customReason || 'Sin señal activa');
+  showPlayerError(`${customReason || 'Esta señal no responde ahora mismo'} (movido a Sin emisión).`);
 }
 
 function showPlayerError(msg) {
@@ -531,6 +1050,8 @@ function openEmbeddedPrivateChannel(channel) {
 
   $('signal-selector').classList.add('hidden');
   $('quality-select').classList.add('hidden');
+  $('subtitle-select').classList.add('hidden');
+  $('btn-yt-subs').classList.add('hidden');
   $('player-overlay-error').classList.add('hidden');
   $('video-player').classList.add('hidden');
   $('radio-stage').classList.add('hidden');
@@ -583,7 +1104,9 @@ function selectChannel(channel) {
   updateFavCurrentBtn();
   renderChannels();
 
-  playStreamAt(0);
+  const healthy = getHealthyIndicesForChannel(channel);
+  const startIdx = healthy.length > 0 ? healthy[0] : 0;
+  playStreamAt(startIdx);
   $('player-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
@@ -603,6 +1126,15 @@ function closePlayer() {
 }
 
 // Event Listeners
+const videoEl = $('video-player');
+if (videoEl && videoEl.textTracks) {
+  videoEl.textTracks.addEventListener('addtrack', () => {
+    rebuildSubtitleDropdown();
+  });
+}
+videoEl.addEventListener('enterpictureinpicture', () => renderActiveSubtitlesNow());
+videoEl.addEventListener('leavepictureinpicture', () => renderActiveSubtitlesNow());
+
 document.querySelectorAll('.type-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     if (btn.dataset.type === state.type) return;
@@ -674,6 +1206,16 @@ $('signal-selector').addEventListener('click', (e) => {
   playStreamAt(Number(btn.dataset.sig));
 });
 
+$('subtitle-select').addEventListener('change', (e) => {
+  applySubtitleSelection(e.target.value);
+});
+
+$('btn-yt-subs').addEventListener('click', () => {
+  state.ytSubsEs = !state.ytSubsEs;
+  playStreamAt(state.currentStreamIdx);
+  showToast(state.ytSubsEs ? 'Subtítulos en español solicitados en YouTube.' : 'Subtítulos de YouTube desactivados.', 'info');
+});
+
 $('quality-select').addEventListener('change', (e) => {
   if (state.hls) state.hls.currentLevel = Number(e.target.value);
 });
@@ -691,6 +1233,12 @@ $('btn-reload-stream').addEventListener('click', () => {
   } else {
     playStreamAt(state.currentStreamIdx);
   }
+});
+$('btn-mark-dead').addEventListener('click', () => {
+  if (!state.currentChannel) return;
+  const deadCh = state.currentChannel;
+  markChannelDead(deadCh, 'Marcado sin señal / en negro');
+  zapChannel(1);
 });
 $('btn-error-retry').addEventListener('click', () => playStreamAt(state.currentStreamIdx));
 $('btn-open-official').addEventListener('click', () => openPrivateAppWindow(state.currentChannel));
