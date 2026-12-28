@@ -249,13 +249,15 @@ body {
   background: #000;
 }
 
-.webview-stage {
+.webview-stage,
+.youtube-stage {
   width: 100%;
   height: 100%;
   background: #000;
 }
 
-.webview-stage webview {
+.webview-stage webview,
+.youtube-stage iframe {
   width: 100%;
   height: 100%;
   display: inline-flex;

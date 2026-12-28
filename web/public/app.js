@@ -143,9 +143,11 @@ function renderChannels() {
   grid.innerHTML = list.map((ch) => {
     const isFav = state.favorites.has(ch.id);
     const isPlaying = state.currentChannel && state.currentChannel.id === ch.id;
-    const badgeHtml = ch.hasDirectStream
-      ? '<span class="badge badge-direct">● Directo</span>'
-      : '<span class="badge badge-app">🔐 Ventana App</span>';
+    const badgeHtml = ch.isYoutubeOnly
+      ? '<span class="badge badge-direct">▶ YouTube Live</span>'
+      : ch.hasDirectStream
+        ? '<span class="badge badge-direct">● Directo</span>'
+        : '<span class="badge badge-app">🔐 Ventana App</span>';
 
     const logoHtml = ch.logo
       ? `<img src="${escapeHtml(ch.logo)}" alt="${escapeHtml(ch.name)}" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'logo-fallback',textContent:'${escapeHtml(initials(ch.name))}'}))" />`
@@ -186,6 +188,11 @@ function destroyWebview() {
   if (stage) {
     stage.innerHTML = '';
     stage.classList.add('hidden');
+  }
+  const ytStage = $('youtube-stage');
+  if (ytStage) {
+    ytStage.innerHTML = '';
+    ytStage.classList.add('hidden');
   }
 }
 
@@ -242,6 +249,33 @@ function playStreamAt(streamIdx) {
   renderSignalButtons();
 
   const isRadio = ch.type === 'radio';
+  const isYoutube = stream.format === 'youtube';
+
+  if (isYoutube) {
+    $('video-player').classList.add('hidden');
+    $('radio-stage').classList.add('hidden');
+    $('btn-pip').classList.add('hidden');
+    $('player-status').textContent = `Directo oficial en YouTube · Señal ${streamIdx + 1}`;
+
+    if (stream.embedUrl) {
+      const ytStage = $('youtube-stage');
+      ytStage.innerHTML = `<iframe src="${escapeHtml(stream.embedUrl)}" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
+      ytStage.classList.remove('hidden');
+    } else if (IS_ELECTRON) {
+      const stage = $('webview-stage');
+      stage.innerHTML = '';
+      const wv = document.createElement('webview');
+      wv.setAttribute('src', stream.url);
+      wv.setAttribute('partition', 'persist:tdt-private');
+      wv.setAttribute('allowpopups', '');
+      stage.appendChild(wv);
+      stage.classList.remove('hidden');
+    } else {
+      window.open(stream.url, '_blank', 'noopener');
+    }
+    return;
+  }
+
   $('video-player').classList.toggle('hidden', isRadio);
   $('radio-stage').classList.toggle('hidden', !isRadio);
   $('btn-pip').classList.toggle('hidden', isRadio);

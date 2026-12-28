@@ -135,6 +135,31 @@ function fetchBuffer(urlStr, redirectsLeft = 5) {
   });
 }
 
+function toYoutubeEmbedUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const channelMatch = u.pathname.match(/^\/channel\/([A-Za-z0-9_-]+)/i);
+    if (channelMatch) {
+      return `https://www.youtube-nocookie.com/embed/live_stream?channel=${encodeURIComponent(channelMatch[1])}&autoplay=1`;
+    }
+    if (u.hostname.includes('youtu.be')) {
+      const vid = u.pathname.replace(/^\/+/, '').split('/')[0];
+      if (vid) return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(vid)}?autoplay=1`;
+    }
+    const vParam = u.searchParams.get('v');
+    if (vParam) {
+      return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(vParam)}?autoplay=1`;
+    }
+    const liveMatch = u.pathname.match(/^\/live\/([A-Za-z0-9_-]+)/i);
+    if (liveMatch) {
+      return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(liveMatch[1])}?autoplay=1`;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 function normalizeTdtChannels(rawJson, type) {
   const countries = Array.isArray(rawJson && rawJson.countries) ? rawJson.countries : [];
   const spain = countries.find((c) => c && String(c.name || '').toLowerCase() === 'spain') || countries[0];
@@ -151,20 +176,33 @@ function normalizeTdtChannels(rawJson, type) {
 
     for (const ch of list) {
       if (!ch || !ch.name) continue;
+      const extraInfo = Array.isArray(ch.extra_info) ? ch.extra_info.map((x) => String(x).toUpperCase()) : [];
       const rawOptions = Array.isArray(ch.options) ? ch.options : [];
       const streams = rawOptions
         .filter((o) => o && typeof o.url === 'string' && /^https?:\/\//i.test(o.url))
-        .map((o) => ({
-          format: String(o.format || 'm3u8').toLowerCase(),
-          url: o.url.trim(),
-          res: o.res || null
-        }));
+        .map((o) => {
+          const fmt = String(o.format || 'm3u8').toLowerCase();
+          const url = o.url.trim();
+          const isYt = fmt === 'youtube' || /(?:youtube\.com|youtu\.be)\//i.test(url);
+          return {
+            format: isYt ? 'youtube' : fmt,
+            url,
+            embedUrl: isYt ? toYoutubeEmbedUrl(url) : null,
+            res: o.res || null
+          };
+        });
 
-      const hlsStreams = streams.filter((s) =>
-        s.format === 'm3u8' || s.format === 'stream' || /\.m3u8(\?|$)/i.test(s.url) || type === 'radio'
+      const playableStreams = streams.filter((s) =>
+        s.format === 'm3u8' || s.format === 'stream' || s.format === 'youtube' || /\.m3u8(\?|$)/i.test(s.url) || type === 'radio'
       );
 
-      const hasDirectStream = hlsStreams.length > 0;
+      // Skip channels marked NOEM ("No emite en directo online", e.g. DMAX, DKISS, VEO7, Ten) when they have no streams
+      if (playableStreams.length === 0 && extraInfo.includes('NOEM')) {
+        continue;
+      }
+
+      const hasDirectStream = playableStreams.length > 0;
+      const isYoutubeOnly = hasDirectStream && playableStreams.every((s) => s.format === 'youtube');
       const web = typeof ch.web === 'string' && /^https?:\/\//i.test(ch.web) ? ch.web.trim() : '';
       if (!hasDirectStream && !web) continue;
 
@@ -176,8 +214,9 @@ function normalizeTdtChannels(rawJson, type) {
         logo: typeof ch.logo === 'string' ? ch.logo.trim() : '',
         web,
         epgId: ch.epg_id || null,
-        streams: hlsStreams,
+        streams: playableStreams,
         hasDirectStream,
+        isYoutubeOnly,
         isPrivateWeb: !hasDirectStream && Boolean(web),
         type
       });
