@@ -1,0 +1,12 @@
+{
+  "name": "tdt-play",
+  "version": "1.0.0",
+  "description": "TDT Play — Reproductor limpio de TDT en abierto y canales con sesión guardada (Developed by Pablo.L)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

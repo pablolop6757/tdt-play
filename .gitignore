@@ -1,0 +1,9 @@
+node_modules/
+dist/
+app-core/
+.data/
+favorites.json
+tv-browser-profile/
+*.log
+.DS_Store
+Thumbs.db

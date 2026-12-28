@@ -1,0 +1,512 @@
+'use strict';
+
+const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { URL } = require('url');
+const { spawn } = require('child_process');
+
+const HOST = process.env.HOST || '127.0.0.1';
+const PORT = Number(process.env.PORT) || 3050;
+const PUBLIC_DIR = path.resolve(__dirname, 'public');
+const DATA_DIR = process.env.TDTPLAY_DATA_DIR
+  ? path.resolve(process.env.TDTPLAY_DATA_DIR)
+  : path.join(os.homedir(), '.tdt-play');
+
+const FAVORITES_FILE = path.join(DATA_DIR, 'favorites.json');
+const TV_PROFILE_DIR = path.join(DATA_DIR, 'tv-browser-profile');
+
+const TDT_TV_URL = 'https://www.tdtchannels.com/lists/tv.json';
+const TDT_RADIO_URL = 'https://www.tdtchannels.com/lists/radio.json';
+const CACHE_TTL_MS = 30 * 60 * 1000;
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon'
+};
+
+const channelCache = {
+  tv: { data: null, fetchedAt: 0 },
+  radio: { data: null, fetchedAt: 0 }
+};
+
+function ensureDataDir() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    return DATA_DIR;
+  } catch {
+    const fallback = path.join(__dirname, '.data');
+    fs.mkdirSync(fallback, { recursive: true });
+    return fallback;
+  }
+}
+
+function loadFavorites() {
+  try {
+    ensureDataDir();
+    if (!fs.existsSync(FAVORITES_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(FAVORITES_FILE, 'utf8'));
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveFavorites(list) {
+  ensureDataDir();
+  const clean = Array.from(new Set(list.filter((x) => typeof x === 'string'))).slice(0, 200);
+  fs.writeFileSync(FAVORITES_FILE, JSON.stringify(clean, null, 2), 'utf8');
+  return clean;
+}
+
+function isBlockedHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  if (!h || h === 'localhost' || h === '::1' || h.endsWith('.local')) return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
+  const m172 = h.match(/^172\.(\d+)\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  return false;
+}
+
+function validateExternalUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new Error('URL vacía');
+  }
+  const parsed = new URL(rawUrl.trim());
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Solo se permiten URLs http/https');
+  }
+  if (isBlockedHost(parsed.hostname)) {
+    throw new Error('Host local/privado no permitido');
+  }
+  return parsed;
+}
+
+function fetchBuffer(urlStr, redirectsLeft = 5) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = validateExternalUrl(urlStr);
+    } catch (err) {
+      return reject(err);
+    }
+
+    const client = parsed.protocol === 'https:' ? https : http;
+    const req = client.get(
+      parsed,
+      {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: '*/*'
+        },
+        timeout: 15000
+      },
+      (upstream) => {
+        const status = upstream.statusCode || 0;
+        if ([301, 302, 303, 307, 308].includes(status) && upstream.headers.location && redirectsLeft > 0) {
+          upstream.resume();
+          const nextUrl = new URL(upstream.headers.location, parsed).toString();
+          resolve(fetchBuffer(nextUrl, redirectsLeft - 1));
+          return;
+        }
+        const chunks = [];
+        upstream.on('data', (c) => chunks.push(c));
+        upstream.on('end', () => {
+          resolve({
+            status,
+            headers: upstream.headers,
+            finalUrl: parsed.toString(),
+            body: Buffer.concat(chunks)
+          });
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Tiempo de espera agotado al conectar con la emisión'));
+    });
+    req.on('error', reject);
+  });
+}
+
+function normalizeTdtChannels(rawJson, type) {
+  const countries = Array.isArray(rawJson && rawJson.countries) ? rawJson.countries : [];
+  const spain = countries.find((c) => c && String(c.name || '').toLowerCase() === 'spain') || countries[0];
+  if (!spain || !Array.isArray(spain.ambits)) return { categories: [], channels: [] };
+
+  const channels = [];
+  const categoriesSet = new Set();
+
+  for (const ambit of spain.ambits) {
+    const category = ambit && ambit.name ? String(ambit.name) : 'Otros';
+    const list = Array.isArray(ambit && ambit.channels) ? ambit.channels : [];
+    if (list.length === 0) continue;
+    categoriesSet.add(category);
+
+    for (const ch of list) {
+      if (!ch || !ch.name) continue;
+      const rawOptions = Array.isArray(ch.options) ? ch.options : [];
+      const streams = rawOptions
+        .filter((o) => o && typeof o.url === 'string' && /^https?:\/\//i.test(o.url))
+        .map((o) => ({
+          format: String(o.format || 'm3u8').toLowerCase(),
+          url: o.url.trim(),
+          res: o.res || null
+        }));
+
+      const hlsStreams = streams.filter((s) =>
+        s.format === 'm3u8' || s.format === 'stream' || /\.m3u8(\?|$)/i.test(s.url) || type === 'radio'
+      );
+
+      const hasDirectStream = hlsStreams.length > 0;
+      const web = typeof ch.web === 'string' && /^https?:\/\//i.test(ch.web) ? ch.web.trim() : '';
+      if (!hasDirectStream && !web) continue;
+
+      const id = `${type}:${category}:${ch.name}`.toLowerCase().replace(/[^a-z0-9:]+/g, '-');
+      channels.push({
+        id,
+        name: String(ch.name).trim(),
+        category,
+        logo: typeof ch.logo === 'string' ? ch.logo.trim() : '',
+        web,
+        epgId: ch.epg_id || null,
+        streams: hlsStreams,
+        hasDirectStream,
+        isPrivateWeb: !hasDirectStream && Boolean(web),
+        type
+      });
+    }
+  }
+
+  return {
+    categories: Array.from(categoriesSet),
+    channels
+  };
+}
+
+async function getChannels(type = 'tv', forceRefresh = false) {
+  const key = type === 'radio' ? 'radio' : 'tv';
+  const entry = channelCache[key];
+  const now = Date.now();
+  if (!forceRefresh && entry.data && now - entry.fetchedAt < CACHE_TTL_MS) {
+    return entry.data;
+  }
+
+  const url = key === 'radio' ? TDT_RADIO_URL : TDT_TV_URL;
+  const res = await fetchBuffer(url);
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`TDTChannels respondió HTTP ${res.status}`);
+  }
+  const parsed = JSON.parse(res.body.toString('utf8'));
+  const normalized = normalizeTdtChannels(parsed, key);
+  entry.data = normalized;
+  entry.fetchedAt = now;
+  return normalized;
+}
+
+function rewriteM3u8(text, baseUrl) {
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+
+      // Rewrite URI="..." attributes inside #EXT-X-KEY / #EXT-X-MEDIA / #EXT-X-MAP
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/gi, (_m, uri) => {
+          try {
+            const abs = new URL(uri, baseUrl).toString();
+            return `URI="/api/proxy?url=${encodeURIComponent(abs)}"`;
+          } catch {
+            return `URI="${uri}"`;
+          }
+        });
+      }
+
+      // Rewrite segment / variant playlist URL
+      try {
+        const abs = new URL(trimmed, baseUrl).toString();
+        return `/api/proxy?url=${encodeURIComponent(abs)}`;
+      } catch {
+        return line;
+      }
+    })
+    .join('\n');
+}
+
+function findBrowserExecutable() {
+  if (process.platform !== 'win32') return null;
+  const candidates = [
+    path.join(process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe')
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
+function openChannelInAppWindow(rawUrl) {
+  const parsed = validateExternalUrl(rawUrl);
+  const urlStr = parsed.toString();
+
+  if (process.platform === 'win32') {
+    const browser = findBrowserExecutable();
+    if (browser) {
+      ensureDataDir();
+      fs.mkdirSync(TV_PROFILE_DIR, { recursive: true });
+      const child = spawn(
+        browser,
+        [
+          `--app=${urlStr}`,
+          `--user-data-dir=${TV_PROFILE_DIR}`,
+          '--window-size=1280,760',
+          '--no-first-run',
+          '--no-default-browser-check'
+        ],
+        { detached: true, stdio: 'ignore' }
+      );
+      child.unref();
+      return { ok: true, mode: 'app-window', browser: path.basename(browser), url: urlStr };
+    }
+    const fallback = spawn('cmd', ['/c', 'start', '', urlStr], { detached: true, stdio: 'ignore' });
+    fallback.unref();
+    return { ok: true, mode: 'default-browser', url: urlStr };
+  }
+
+  return { ok: false, error: 'Modo ventana dedicada solo disponible en Windows.' };
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(body, 'utf8')
+  });
+  res.end(body);
+}
+
+function sendText(res, status, text, type = 'text/plain; charset=utf-8') {
+  res.writeHead(status, {
+    'Content-Type': type,
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(text, 'utf8')
+  });
+  res.end(text);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > 128 * 1024) {
+        reject(new Error('Body demasiado grande'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('JSON inválido'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function serveStatic(res, pathname) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return sendText(res, 400, 'Bad Request');
+  }
+  if (decoded.includes('\0')) return sendText(res, 400, 'Bad Request');
+  const rel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+  const resolved = path.resolve(PUBLIC_DIR, rel);
+  if (!resolved.toLowerCase().startsWith(PUBLIC_DIR.toLowerCase() + path.sep)) {
+    return sendText(res, 403, 'Forbidden');
+  }
+  fs.stat(resolved, (err, stat) => {
+    if (err || !stat.isFile()) return sendText(res, 404, 'Not Found');
+    const ext = path.extname(resolved).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+      'Content-Length': stat.size
+    });
+    fs.createReadStream(resolved).pipe(res);
+  });
+}
+
+async function handleProxy(res, targetUrl) {
+  const parsed = validateExternalUrl(targetUrl);
+  const isPlaylistHint = /\.m3u8(\?|$)/i.test(parsed.pathname + parsed.search);
+
+  if (isPlaylistHint) {
+    const upstream = await fetchBuffer(parsed.toString());
+    if (upstream.status < 200 || upstream.status >= 300) {
+      return sendText(res, upstream.status || 502, `Error de emisión (${upstream.status})`);
+    }
+    const text = upstream.body.toString('utf8');
+    const rewritten = text.includes('#EXTM3U') ? rewriteM3u8(text, upstream.finalUrl) : text;
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+      'Content-Length': Buffer.byteLength(rewritten, 'utf8')
+    });
+    res.end(rewritten);
+    return;
+  }
+
+  // Stream binary media segments (.ts, .m4s, audio) directly
+  const client = parsed.protocol === 'https:' ? https : http;
+  const req = client.get(
+    parsed,
+    {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: '*/*'
+      },
+      timeout: 15000
+    },
+    (upstream) => {
+      const status = upstream.statusCode || 502;
+      if ([301, 302, 303, 307, 308].includes(status) && upstream.headers.location) {
+        upstream.resume();
+        const nextUrl = new URL(upstream.headers.location, parsed).toString();
+        handleProxy(res, nextUrl).catch(() => {
+          if (!res.headersSent) sendText(res, 502, 'Proxy error');
+        });
+        return;
+      }
+
+      const contentType = upstream.headers['content-type'] || 'application/octet-stream';
+      if (/mpegurl|m3u8/i.test(contentType)) {
+        const chunks = [];
+        upstream.on('data', (c) => chunks.push(c));
+        upstream.on('end', () => {
+          const txt = Buffer.concat(chunks).toString('utf8');
+          const rewritten = txt.includes('#EXTM3U') ? rewriteM3u8(txt, parsed.toString()) : txt;
+          res.writeHead(status, {
+            'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'no-store',
+            'Content-Length': Buffer.byteLength(rewritten, 'utf8')
+          });
+          res.end(rewritten);
+        });
+        return;
+      }
+
+      res.writeHead(status, {
+        'Content-Type': contentType,
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-store'
+      });
+      upstream.pipe(res);
+    }
+  );
+  req.on('timeout', () => req.destroy(new Error('Timeout')));
+  req.on('error', () => {
+    if (!res.headersSent) sendText(res, 502, 'No se pudo conectar con el servidor de vídeo');
+  });
+}
+
+async function handleApi(req, res, parsedUrl) {
+  const { pathname, searchParams } = parsedUrl;
+  const method = req.method;
+
+  try {
+    if (pathname === '/api/channels' && method === 'GET') {
+      const type = searchParams.get('type') === 'radio' ? 'radio' : 'tv';
+      const refresh = searchParams.get('refresh') === '1';
+      const data = await getChannels(type, refresh);
+      return sendJson(res, 200, { ok: true, type, ...data });
+    }
+
+    if (pathname === '/api/proxy' && method === 'GET') {
+      const target = searchParams.get('url');
+      if (!target) return sendText(res, 400, 'Missing url');
+      await handleProxy(res, target);
+      return;
+    }
+
+    if (pathname === '/api/favorites' && method === 'GET') {
+      return sendJson(res, 200, { ok: true, favorites: loadFavorites() });
+    }
+
+    if (pathname === '/api/favorites' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const saved = saveFavorites(Array.isArray(body.favorites) ? body.favorites : []);
+      return sendJson(res, 200, { ok: true, favorites: saved });
+    }
+
+    if (pathname === '/api/open-app-window' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = openChannelInAppWindow(body.url);
+      return sendJson(res, 200, result);
+    }
+
+    return sendJson(res, 404, { ok: false, error: 'Ruta API no encontrada' });
+  } catch (err) {
+    if (!res.headersSent) {
+      return sendJson(res, 500, { ok: false, error: err && err.message ? err.message : 'Error interno' });
+    }
+  }
+}
+
+const server = http.createServer((req, res) => {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(req.url, `http://${HOST}:${PORT}`);
+  } catch {
+    return sendText(res, 400, 'Bad Request');
+  }
+
+  if (parsedUrl.pathname.startsWith('/api/')) {
+    handleApi(req, res, parsedUrl);
+    return;
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return sendText(res, 405, 'Method Not Allowed');
+  }
+
+  serveStatic(res, parsedUrl.pathname);
+});
+
+function startServer(portOverride) {
+  const listenPort = typeof portOverride === 'number' ? portOverride : PORT;
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(listenPort, HOST, () => {
+      server.removeListener('error', reject);
+      const addr = server.address();
+      const actualPort = addr && typeof addr === 'object' ? addr.port : listenPort;
+      console.log(`TDT Play escuchando en http://${HOST}:${actualPort}`);
+      resolve({ server, port: actualPort, host: HOST });
+    });
+  });
+}
+
+if (require.main === module) {
+  startServer();
+}
+
+module.exports = { startServer, server };

@@ -1,0 +1,467 @@
+'use strict';
+
+const MAIN_CATEGORIES = [
+  { id: 'all', label: '📺 Todos' },
+  { id: 'favorites', label: '⭐ Favoritos' },
+  { id: 'Generalistas', label: '🎬 Generalistas' },
+  { id: 'Informativos', label: '📰 Informativos' },
+  { id: 'Deportivos', label: '⚽ Deportivos' },
+  { id: 'Infantiles', label: '🧸 Infantiles' },
+  { id: 'P. de Asturias', label: '🏔️ Asturias' },
+  { id: 'autonomicas', label: '🗺️ Autonómicas' },
+  { id: 'privadas', label: '🔐 Privadas (App)' }
+];
+
+const NATIONAL_SET = new Set([
+  'Generalistas', 'Informativos', 'Deportivos', 'Infantiles', 'Eventuales', 'Streaming', 'Musicales'
+]);
+
+const state = {
+  type: 'tv',
+  channels: [],
+  favorites: new Set(),
+  activeCategory: 'all',
+  search: '',
+  currentChannel: null,
+  currentStreamIdx: 0,
+  hls: null
+};
+
+const $ = (id) => document.getElementById(id);
+
+function showToast(msg, type = 'info') {
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  $('toast-container').appendChild(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function initials(name) {
+  return String(name || 'TV')
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((w) => w[0] || '')
+    .join('')
+    .toUpperCase();
+}
+
+async function apiJson(url, opts = {}) {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `Error HTTP ${res.status}`);
+  }
+  return data;
+}
+
+async function loadFavorites() {
+  try {
+    const data = await apiJson('/api/favorites');
+    state.favorites = new Set(data.favorites || []);
+  } catch {
+    state.favorites = new Set();
+  }
+}
+
+async function toggleFavorite(channelId) {
+  if (state.favorites.has(channelId)) {
+    state.favorites.delete(channelId);
+  } else {
+    state.favorites.add(channelId);
+  }
+  updateFavCurrentBtn();
+  renderChannels();
+  try {
+    await apiJson('/api/favorites', {
+      method: 'POST',
+      body: JSON.stringify({ favorites: Array.from(state.favorites) })
+    });
+  } catch {
+    // ignore save error
+  }
+}
+
+function renderCategories() {
+  const bar = $('category-bar');
+  const cats = state.type === 'radio'
+    ? [
+        { id: 'all', label: '📻 Todas las radios' },
+        { id: 'favorites', label: '⭐ Favoritas' },
+        { id: 'Generalistas', label: '🎙️ Generalistas' },
+        { id: 'Musicales', label: '🎵 Musicales' },
+        { id: 'Deportivos', label: '⚽ Deportes' },
+        { id: 'P. de Asturias', label: '🏔️ Asturias' },
+        { id: 'autonomicas', label: '🗺️ Autonómicas' }
+      ]
+    : MAIN_CATEGORIES;
+
+  bar.innerHTML = cats
+    .map((c) => `<button type="button" class="cat-pill ${state.activeCategory === c.id ? 'active' : ''}" data-cat="${c.id}">${c.label}</button>`)
+    .join('');
+}
+
+function getFilteredChannels() {
+  const q = state.search.trim().toLowerCase();
+  return state.channels.filter((ch) => {
+    if (q && !`${ch.name} ${ch.category}`.toLowerCase().includes(q)) return false;
+    if (state.activeCategory === 'all') return true;
+    if (state.activeCategory === 'favorites') return state.favorites.has(ch.id);
+    if (state.activeCategory === 'privadas') return ch.isPrivateWeb;
+    if (state.activeCategory === 'autonomicas') return !NATIONAL_SET.has(ch.category);
+    return ch.category === state.activeCategory;
+  });
+}
+
+function renderChannels() {
+  const list = getFilteredChannels();
+  const grid = $('channels-grid');
+  const activeCatObj = MAIN_CATEGORIES.find((c) => c.id === state.activeCategory);
+  $('section-title').textContent = state.search
+    ? `Resultados para "${state.search}"`
+    : (activeCatObj ? activeCatObj.label.replace(/^[^\s]+\s/, '') : state.activeCategory);
+  $('channels-count').textContent = `${list.length} canales`;
+
+  if (list.length === 0) {
+    grid.innerHTML = '<div class="loading-box">No hay canales en esta vista. Prueba otra categoría o limpia el buscador.</div>';
+    return;
+  }
+
+  grid.innerHTML = list.map((ch) => {
+    const isFav = state.favorites.has(ch.id);
+    const isPlaying = state.currentChannel && state.currentChannel.id === ch.id;
+    const badgeHtml = ch.hasDirectStream
+      ? '<span class="badge badge-direct">● Directo</span>'
+      : '<span class="badge badge-app">🔐 Ventana App</span>';
+
+    const logoHtml = ch.logo
+      ? `<img src="${escapeHtml(ch.logo)}" alt="${escapeHtml(ch.name)}" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'logo-fallback',textContent:'${escapeHtml(initials(ch.name))}'}))" />`
+      : `<span class="logo-fallback">${escapeHtml(initials(ch.name))}</span>`;
+
+    return `
+      <article class="channel-card ${isPlaying ? 'playing' : ''}" data-id="${escapeHtml(ch.id)}">
+        <button type="button" class="fav-btn ${isFav ? 'is-fav' : ''}" data-fav="${escapeHtml(ch.id)}" title="Favorito">
+          ${isFav ? '★' : '☆'}
+        </button>
+        <div class="logo-wrap">${logoHtml}</div>
+        <div class="channel-name">${escapeHtml(ch.name)}</div>
+        <div class="channel-meta">
+          ${badgeHtml}
+          <span class="badge badge-muted">${escapeHtml(ch.category)}</span>
+        </div>
+      </article>
+    `;
+  }).join('');
+}
+
+async function loadChannels(forceRefresh = false) {
+  $('channels-grid').innerHTML = '<div class="loading-box">Cargando catálogo oficial de TDT en abierto...</div>';
+  try {
+    const data = await apiJson(`/api/channels?type=${state.type}${forceRefresh ? '&refresh=1' : ''}`);
+    state.channels = data.channels || [];
+    renderCategories();
+    renderChannels();
+    if (forceRefresh) showToast(`Catálogo actualizado (${state.channels.length} canales).`, 'success');
+  } catch (err) {
+    $('channels-grid').innerHTML = `<div class="loading-box">Error al cargar canales: ${escapeHtml(err.message)}</div>`;
+    showToast(err.message, 'error');
+  }
+}
+
+function destroyHls() {
+  if (state.hls) {
+    state.hls.destroy();
+    state.hls = null;
+  }
+  const v = $('video-player');
+  v.pause();
+  v.removeAttribute('src');
+  v.load();
+
+  const a = $('audio-player');
+  a.pause();
+  a.removeAttribute('src');
+  a.load();
+}
+
+function updateFavCurrentBtn() {
+  if (!state.currentChannel) return;
+  const isFav = state.favorites.has(state.currentChannel.id);
+  const btn = $('btn-fav-current');
+  btn.textContent = isFav ? '★' : '☆';
+  btn.style.color = isFav ? '#fbbf24' : '';
+}
+
+function renderSignalButtons() {
+  const wrap = $('signal-selector');
+  const ch = state.currentChannel;
+  if (!ch || !ch.streams || ch.streams.length <= 1) {
+    wrap.classList.add('hidden');
+    wrap.innerHTML = '';
+    return;
+  }
+  wrap.classList.remove('hidden');
+  wrap.innerHTML = ch.streams
+    .map((_, idx) => `<button type="button" class="btn btn-secondary btn-sm ${idx === state.currentStreamIdx ? 'active-sig' : ''}" data-sig="${idx}">Señal ${idx + 1}</button>`)
+    .join('');
+}
+
+function playStreamAt(streamIdx) {
+  const ch = state.currentChannel;
+  if (!ch || !ch.streams || !ch.streams[streamIdx]) return;
+
+  state.currentStreamIdx = streamIdx;
+  const stream = ch.streams[streamIdx];
+  const proxiedUrl = `/api/proxy?url=${encodeURIComponent(stream.url)}`;
+
+  destroyHls();
+  $('player-overlay-error').classList.add('hidden');
+  $('quality-select').classList.add('hidden');
+  renderSignalButtons();
+
+  const isRadio = ch.type === 'radio';
+  $('video-player').classList.toggle('hidden', isRadio);
+  $('radio-stage').classList.toggle('hidden', !isRadio);
+  $('btn-pip').classList.toggle('hidden', isRadio);
+
+  if (isRadio) {
+    $('radio-now-title').textContent = `📻 ${ch.name} — en directo`;
+    $('player-status').textContent = `Reproduciendo señal ${streamIdx + 1}...`;
+    const audio = $('audio-player');
+    if (stream.url.includes('.m3u8') && window.Hls && window.Hls.isSupported()) {
+      const hls = new window.Hls({ lowLatencyMode: true });
+      state.hls = hls;
+      hls.loadSource(proxiedUrl);
+      hls.attachMedia(audio);
+      hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        audio.play().catch(() => {});
+        $('player-status').textContent = `Conectado · Señal ${streamIdx + 1}`;
+      });
+      hls.on(window.Hls.Events.ERROR, (_ev, data) => {
+        if (data.fatal) handleStreamFailure();
+      });
+    } else {
+      audio.src = proxiedUrl;
+      audio.play().catch(() => {});
+      $('player-status').textContent = `Conectado · Señal ${streamIdx + 1}`;
+    }
+    return;
+  }
+
+  const video = $('video-player');
+  $('player-status').textContent = `Cargando señal ${streamIdx + 1}...`;
+
+  if (window.Hls && window.Hls.isSupported()) {
+    const hls = new window.Hls({
+      enableWorker: true,
+      lowLatencyMode: true,
+      backBufferLength: 30
+    });
+    state.hls = hls;
+    hls.loadSource(proxiedUrl);
+    hls.attachMedia(video);
+
+    hls.on(window.Hls.Events.MANIFEST_PARSED, (_ev, data) => {
+      video.play().catch(() => {});
+      $('player-status').textContent = `En directo · Señal ${streamIdx + 1}`;
+      if (data.levels && data.levels.length > 1) {
+        const sel = $('quality-select');
+        sel.innerHTML = '<option value="-1">Calidad: Auto</option>' +
+          data.levels.map((lvl, i) => `<option value="${i}">${lvl.height ? `${lvl.height}p` : `Nivel ${i + 1}`}</option>`).join('');
+        sel.value = '-1';
+        sel.classList.remove('hidden');
+      }
+    });
+
+    hls.on(window.Hls.Events.ERROR, (_ev, data) => {
+      if (data.fatal) {
+        handleStreamFailure();
+      }
+    });
+  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    video.src = proxiedUrl;
+    video.play().catch(() => {});
+  } else {
+    showPlayerError('Tu navegador no soporta reproducción HLS.');
+  }
+}
+
+function handleStreamFailure() {
+  const ch = state.currentChannel;
+  if (ch && ch.streams && state.currentStreamIdx + 1 < ch.streams.length) {
+    showToast(`Señal ${state.currentStreamIdx + 1} no responde, probando señal ${state.currentStreamIdx + 2}...`, 'info');
+    playStreamAt(state.currentStreamIdx + 1);
+    return;
+  }
+  showPlayerError('Esta señal no responde ahora mismo (puede tener geobloqueo o estar temporalmente caída).');
+}
+
+function showPlayerError(msg) {
+  $('player-status').textContent = 'Señal no disponible';
+  $('player-error-msg').textContent = msg;
+  $('player-overlay-error').classList.remove('hidden');
+  $('btn-error-official').classList.toggle('hidden', !(state.currentChannel && state.currentChannel.web));
+}
+
+async function openPrivateAppWindow(channel) {
+  if (!channel || !channel.web) {
+    showToast('Este canal no tiene enlace oficial disponible.', 'error');
+    return;
+  }
+  try {
+    showToast(`Abriendo ${channel.name} en ventana dedicada (sesión guardada)...`, 'info');
+    await apiJson('/api/open-app-window', {
+      method: 'POST',
+      body: JSON.stringify({ url: channel.web, name: channel.name })
+    });
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function selectChannel(channel) {
+  if (!channel) return;
+
+  if (!channel.hasDirectStream) {
+    openPrivateAppWindow(channel);
+    return;
+  }
+
+  state.currentChannel = channel;
+  $('player-section').classList.remove('hidden');
+  $('player-name').textContent = channel.name;
+  $('player-category').textContent = channel.category;
+  const logoEl = $('player-logo');
+  if (channel.logo) {
+    logoEl.src = channel.logo;
+    logoEl.classList.remove('hidden');
+  } else {
+    logoEl.classList.add('hidden');
+  }
+  $('btn-open-official').classList.toggle('hidden', !channel.web);
+  updateFavCurrentBtn();
+  renderChannels();
+
+  playStreamAt(0);
+  $('player-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function zapChannel(delta) {
+  const playable = getFilteredChannels().filter((c) => c.hasDirectStream);
+  if (playable.length === 0) return;
+  const idx = state.currentChannel ? playable.findIndex((c) => c.id === state.currentChannel.id) : -1;
+  const nextIdx = (idx + delta + playable.length) % playable.length;
+  selectChannel(playable[nextIdx]);
+}
+
+function closePlayer() {
+  destroyHls();
+  state.currentChannel = null;
+  $('player-section').classList.add('hidden');
+  renderChannels();
+}
+
+// Event Listeners
+document.querySelectorAll('.type-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    if (btn.dataset.type === state.type) return;
+    document.querySelectorAll('.type-btn').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    state.type = btn.dataset.type;
+    state.activeCategory = 'all';
+    closePlayer();
+    loadChannels(false);
+  });
+});
+
+$('category-bar').addEventListener('click', (e) => {
+  const pill = e.target.closest('.cat-pill');
+  if (!pill) return;
+  state.activeCategory = pill.dataset.cat;
+  renderCategories();
+  renderChannels();
+});
+
+$('search-input').addEventListener('input', (e) => {
+  state.search = e.target.value;
+  renderChannels();
+});
+
+$('btn-refresh').addEventListener('click', () => loadChannels(true));
+
+$('channels-grid').addEventListener('click', (e) => {
+  const favBtn = e.target.closest('[data-fav]');
+  if (favBtn) {
+    e.stopPropagation();
+    toggleFavorite(favBtn.dataset.fav);
+    return;
+  }
+  const card = e.target.closest('.channel-card');
+  if (!card) return;
+  const ch = state.channels.find((c) => c.id === card.dataset.id);
+  selectChannel(ch);
+});
+
+$('signal-selector').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-sig]');
+  if (!btn) return;
+  playStreamAt(Number(btn.dataset.sig));
+});
+
+$('quality-select').addEventListener('change', (e) => {
+  if (state.hls) state.hls.currentLevel = Number(e.target.value);
+});
+
+$('btn-prev-ch').addEventListener('click', () => zapChannel(-1));
+$('btn-next-ch').addEventListener('click', () => zapChannel(1));
+$('btn-fav-current').addEventListener('click', () => {
+  if (state.currentChannel) toggleFavorite(state.currentChannel.id);
+});
+$('btn-reload-stream').addEventListener('click', () => playStreamAt(state.currentStreamIdx));
+$('btn-error-retry').addEventListener('click', () => playStreamAt(state.currentStreamIdx));
+$('btn-open-official').addEventListener('click', () => openPrivateAppWindow(state.currentChannel));
+$('btn-error-official').addEventListener('click', () => openPrivateAppWindow(state.currentChannel));
+$('btn-close-player').addEventListener('click', closePlayer);
+
+$('btn-pip').addEventListener('click', async () => {
+  const v = $('video-player');
+  try {
+    if (document.pictureInPictureElement) {
+      await document.exitPictureInPicture();
+    } else if (document.pictureInPictureEnabled) {
+      await v.requestPictureInPicture();
+    } else {
+      showToast('Tu navegador no soporta ventana flotante PiP.', 'info');
+    }
+  } catch (err) {
+    showToast(`No se pudo activar PiP: ${err.message}`, 'error');
+  }
+});
+
+// Keyboard zapping shortcuts
+document.addEventListener('keydown', (e) => {
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+  if (!state.currentChannel) return;
+  if (e.key === 'ArrowUp') { e.preventDefault(); zapChannel(-1); }
+  else if (e.key === 'ArrowDown') { e.preventDefault(); zapChannel(1); }
+  else if (e.key === 'Escape') { closePlayer(); }
+  else if (e.key.toLowerCase() === 'm') { $('video-player').muted = !$('video-player').muted; }
+});
+
+// Boot
+(async function init() {
+  await loadFavorites();
+  renderCategories();
+  await loadChannels(false);
+})();

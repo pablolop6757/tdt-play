@@ -1,0 +1,59 @@
+{
+  "name": "tdt-play-desktop",
+  "version": "1.0.0",
+  "description": "TDT Play — Aplicación de escritorio para ver la TDT de España en directo (Developed by Pablo.L)",
+  "author": "Pablo.L",
+  "main": "main.js",
+  "scripts": {
+    "sync": "node scripts/sync-core.js",
+    "start": "node scripts/sync-core.js && electron .",
+    "build": "node scripts/sync-core.js && electron-builder --win nsis --publish never"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "rcedit": "^5.0.2"
+  },
+  "build": {
+    "appId": "com.pablol.tdt-play",
+    "productName": "TDT Play",
+    "copyright": "Developed by Pablo.L",
+    "afterPack": "scripts/set-icon.js",
+    "directories": {
+      "buildResources": "build",
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "app-core/**/*",
+      "build/icon.png",
+      "build/icon.ico"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false,
+      "artifactName": "TDT-Play-Setup-${version}.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "TDT Play",
+      "installerLanguages": [
+        "es_ES"
+      ],
+      "language": "3082",
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}
