@@ -1,5 +1,7 @@
 'use strict';
 
+const IS_ELECTRON = /Electron/i.test(navigator.userAgent);
+
 const MAIN_CATEGORIES = [
   { id: 'all', label: '📺 Todos' },
   { id: 'favorites', label: '⭐ Favoritos' },
@@ -179,7 +181,16 @@ async function loadChannels(forceRefresh = false) {
   }
 }
 
+function destroyWebview() {
+  const stage = $('webview-stage');
+  if (stage) {
+    stage.innerHTML = '';
+    stage.classList.add('hidden');
+  }
+}
+
 function destroyHls() {
+  destroyWebview();
   if (state.hls) {
     state.hls.destroy();
     state.hls = null;
@@ -330,14 +341,59 @@ async function openPrivateAppWindow(channel) {
   }
 }
 
+function openEmbeddedPrivateChannel(channel) {
+  destroyHls();
+  state.currentChannel = channel;
+  $('player-section').classList.remove('hidden');
+  $('player-name').textContent = channel.name;
+  $('player-category').textContent = channel.category;
+  const logoEl = $('player-logo');
+  if (channel.logo) {
+    logoEl.src = channel.logo;
+    logoEl.classList.remove('hidden');
+  } else {
+    logoEl.classList.add('hidden');
+  }
+
+  $('signal-selector').classList.add('hidden');
+  $('quality-select').classList.add('hidden');
+  $('player-overlay-error').classList.add('hidden');
+  $('video-player').classList.add('hidden');
+  $('radio-stage').classList.add('hidden');
+  $('btn-pip').classList.add('hidden');
+  $('btn-open-official').classList.remove('hidden');
+  $('btn-open-official').textContent = '🪟 Abrir en Edge';
+  $('btn-open-official').title = 'Abrir en ventana Edge (recomendado si el canal pide DRM Widevine)';
+  $('player-status').textContent = 'Reproductor integrado · Sesión guardada en la app';
+
+  const stage = $('webview-stage');
+  stage.innerHTML = '';
+  const wv = document.createElement('webview');
+  wv.setAttribute('src', channel.web);
+  wv.setAttribute('partition', 'persist:tdt-private');
+  wv.setAttribute('allowpopups', '');
+  wv.setAttribute('useragent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36');
+  stage.appendChild(wv);
+  stage.classList.remove('hidden');
+
+  updateFavCurrentBtn();
+  renderChannels();
+  $('player-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
 function selectChannel(channel) {
   if (!channel) return;
 
   if (!channel.hasDirectStream) {
-    openPrivateAppWindow(channel);
+    if (IS_ELECTRON && channel.web) {
+      openEmbeddedPrivateChannel(channel);
+    } else {
+      openPrivateAppWindow(channel);
+    }
     return;
   }
 
+  $('btn-open-official').textContent = '🌐 Oficial';
   state.currentChannel = channel;
   $('player-section').classList.remove('hidden');
   $('player-name').textContent = channel.name;
@@ -428,7 +484,15 @@ $('btn-next-ch').addEventListener('click', () => zapChannel(1));
 $('btn-fav-current').addEventListener('click', () => {
   if (state.currentChannel) toggleFavorite(state.currentChannel.id);
 });
-$('btn-reload-stream').addEventListener('click', () => playStreamAt(state.currentStreamIdx));
+$('btn-reload-stream').addEventListener('click', () => {
+  if (state.currentChannel && !state.currentChannel.hasDirectStream && IS_ELECTRON) {
+    const wv = document.querySelector('#webview-stage webview');
+    if (wv && typeof wv.reload === 'function') wv.reload();
+    else openEmbeddedPrivateChannel(state.currentChannel);
+  } else {
+    playStreamAt(state.currentStreamIdx);
+  }
+});
 $('btn-error-retry').addEventListener('click', () => playStreamAt(state.currentStreamIdx));
 $('btn-open-official').addEventListener('click', () => openPrivateAppWindow(state.currentChannel));
 $('btn-error-official').addEventListener('click', () => openPrivateAppWindow(state.currentChannel));

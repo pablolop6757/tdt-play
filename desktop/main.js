@@ -2,7 +2,9 @@
 
 const path = require('path');
 const fs = require('fs');
-const { app, BrowserWindow, shell, dialog } = require('electron');
+const { app, BrowserWindow, shell, dialog, session } = require('electron');
+
+const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 let mainWindow = null;
 let serverHandle = null;
@@ -28,6 +30,9 @@ async function createWindow() {
   const { startServer } = require('./app-core/server');
   serverHandle = await startServer(0);
 
+  const privateSession = session.fromPartition('persist:tdt-private');
+  privateSession.setUserAgent(CHROME_UA);
+
   const iconPath = path.join(__dirname, 'build', 'icon.ico');
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -40,7 +45,8 @@ async function createWindow() {
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
       nodeIntegration: false,
-      contextIsolation: true
+      contextIsolation: true,
+      webviewTag: true
     }
   });
 

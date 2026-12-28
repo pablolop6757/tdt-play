@@ -1,6 +1,6 @@
 {
   "name": "tdt-play-desktop",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "TDT Play — Aplicación de escritorio para ver la TDT de España en directo (Developed by Pablo.L)",
   "author": "Pablo.L",
   "main": "main.js",
